@@ -119,6 +119,13 @@ Ogni sostanza viene riconosciuta su **PubChem** (nome IUPAC, formula, CID). Poi 
 
 Con «📝 Aggiungi i nomi IUPAC alle Note» i nomi finiscono nell'esperimento (e nel Word). Serve la connessione a internet; le risposte di PubChem restano in memoria per non ripetere le richieste.
 
+## 🧭 Schema di sintesi e presentazione PowerPoint
+Dal menu **📂 Documenti ▾** (o dal menu di un gruppo) → **🧭 Schema e presentazione**. Scegli gruppo o progetto e la lingua:
+- l'**AI** (Claude o Gemini) legge gli esperimenti (procedura, risultati, tabella reagenti, strutture ChemDraw/MOL) e, se le reazioni sono collegate (il prodotto di una è il reagente della successiva), ricostruisce lo **schema di sintesi**: strutture disegnate quando ci sono (con l'editor JSME), condizioni sopra la freccia, resa sotto, passaggi non riusciti tratteggiati in rosso;
+- con **📊 Crea la presentazione PowerPoint** nasce un `.pptx` in `Documenti/_Riepiloghi`: titolo, schema, un **capitolo per ogni tipo di reazione** (le reazioni dello stesso tipo finiscono insieme), una diapositiva per esperimento con reagenti, condizioni, resa, esito e la struttura, e le conclusioni. Anche gli esperimenti non riusciti sono inclusi, come feedback negativo.
+
+L'AI usa solo i dati scritti nel Diario: va sempre controllato. Lo schema resta in memoria e non si richiede di nuovo all'AI finché non premi «↻ Rifai con l'AI».
+
 ## ☁️ Google Drive (sincronizzazione e backup)
 Serve l'app **Google Drive per desktop**: crea una cartella sincronizzata (Mac: di solito `~/Library/CloudStorage/GoogleDrive-…/Il mio Drive`; Windows: un'unità tipo `G:\Il mio Drive`). In «🔑 Chiavi API e impostazioni» → **Cartella di Google Drive** premi «🔎 Cerca Google Drive» (o scrivi il percorso) e salva.
 
@@ -172,7 +179,7 @@ L'AI è istruita a non inventare dati e a segnalare con [da completare: …] ci�
 - `legacy/diario_finestra_nativa.py` — vecchia versione con finestra nativa (richiede `customtkinter`); non più mantenuta.
 
 ## Prove automatiche
-`python3 tests/test_sync.py` prova la sincronizzazione con una cartella Drive finta; `python3 tests/test_windows.py` prova le parti che cambiano tra Mac e Windows (simulate). `python3 tests/test_chimica.py` prova la lettura delle strutture ChemDraw/MOL e la ricerca delle reazioni (PubChem simulato). Lavorano in cartelle temporanee e non toccano i tuoi dati.
+`python3 tests/test_sync.py` prova la sincronizzazione con una cartella Drive finta; `python3 tests/test_windows.py` prova le parti che cambiano tra Mac e Windows (simulate). `python3 tests/test_presentazione.py` prova schema e PowerPoint (AI simulata). `python3 tests/test_chimica.py` prova la lettura delle strutture ChemDraw/MOL e la ricerca delle reazioni (PubChem simulato). Lavorano in cartelle temporanee e non toccano i tuoi dati.
 
 ## Licenza
 MIT — vedi il file `LICENSE`.

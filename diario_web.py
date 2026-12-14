@@ -42,7 +42,7 @@ for _st in (sys.stdout, sys.stderr):
 
 APP_DIR = os.path.expanduser("~/DiarioRicercatore")
 # Versione del programma: va aumentata a ogni rilascio (la copia con il numero piu' alto vince).
-APP_VERSION = "2026.11.19.1"
+APP_VERSION = "2026.12.14.1"
 # Copia "installata": e' sempre questa a girare, cosi' icona, aggiornamenti e avvii da cartelle diverse usano lo stesso file.
 INSTALL_PATH = os.path.join(APP_DIR, "app", "diario_web.py")
 ATT_DIR = os.path.join(APP_DIR, "allegati")
@@ -187,7 +187,7 @@ def curl_json(url, headers, body=None, timeout=150, who="il servizio AI"):
         raise RuntimeError("Risposta non valida da %s: %s" % (who, p.stdout[:200]))
 
 
-def ask_claude(system, user):
+def ask_claude(system, user, max_tokens=3000):
     key = get_api_key()
     if not key:
         raise RuntimeError("NOKEY:claude")
@@ -195,7 +195,7 @@ def ask_claude(system, user):
     out = curl_json(
         ANTHROPIC_URL,
         {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        {"model": MODEL, "max_tokens": 3000, "system": system,
+        {"model": MODEL, "max_tokens": max_tokens, "system": system,
          "messages": [{"role": "user", "content": user}]},
         who="Claude")
     if out.get("type") == "error":
@@ -1973,7 +1973,7 @@ def api_quit(d):
     return {"ok": True}
 
 
-READONLY_ROUTES = {"/api/chem_detect", "/api/chem_identify", "/api/chem_image", "/api/multi_info", "/api/sync_ver", "/api/lab_thread", "/api/lab_send", "/api/msg_thread", "/api/msg_status", "/api/lab_get", "/api/lab_add", "/api/lab_remove", "/api/lab_exp", "/api/lab_seen", "/api/lab_open", "/api/pick_folder", "/api/update_check", "/api/update_apply", "/api/ui_lang", "/api/shortcut", "/api/projects", "/api/ping", "/api/quit", "/api/get", "/api/list", "/api/tree", "/api/key_status", "/api/ds_list", "/api/ai", "/api/clip_paste_probe"}
+READONLY_ROUTES = {"/api/synth_plan", "/api/synth_pptx", "/api/synth_scheme", "/api/chem_detect", "/api/chem_identify", "/api/chem_image", "/api/multi_info", "/api/sync_ver", "/api/lab_thread", "/api/lab_send", "/api/msg_thread", "/api/msg_status", "/api/lab_get", "/api/lab_add", "/api/lab_remove", "/api/lab_exp", "/api/lab_seen", "/api/lab_open", "/api/pick_folder", "/api/update_check", "/api/update_apply", "/api/ui_lang", "/api/shortcut", "/api/projects", "/api/ping", "/api/quit", "/api/get", "/api/list", "/api/tree", "/api/key_status", "/api/ds_list", "/api/ai", "/api/clip_paste_probe"}
 
 
 def docs_kick():
@@ -4824,6 +4824,622 @@ def api_chem_search(d):
     return res
 
 
+# ---------------- Schema di sintesi e presentazione PowerPoint (con l'AI) ----------------
+def _select_exps(con, d):
+    """Esperimenti di un gruppo (con i sottogruppi) o di un progetto, in ordine di data."""
+    if d.get("group_id") is not None:
+        gid = int(d["group_id"])
+        g = con.execute("SELECT name FROM exp_groups WHERE id=?", (gid,)).fetchone()
+        if not g:
+            raise RuntimeError("Gruppo non trovato.")
+        ids = [gid] + sorted(group_descendants(con, gid))
+        rows = con.execute("SELECT * FROM experiments WHERE group_id IN (%s)" % ",".join("?" * len(ids)), ids).fetchall()
+        title = " / ".join(group_parts(con, gid))
+    else:
+        proj = s(d.get("project")).strip()
+        if not proj:
+            raise RuntimeError("Scegli un gruppo o un progetto.")
+        rows = con.execute("SELECT * FROM experiments WHERE project=?", (proj,)).fetchall()
+        title = proj
+    if not rows:
+        raise RuntimeError("Non ci sono esperimenti in questo gruppo o progetto.")
+
+    def dkey(r):
+        m = re.match(r"^\s*(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2,4})", s(r["date"]))
+        if m:
+            y = int(m.group(3))
+            y += 2000 if y < 100 else 0
+            return (y, int(m.group(2)), int(m.group(1)), r["id"])
+        return (9999, 0, 0, r["id"])
+    return title, sorted(rows, key=dkey)
+
+
+def _cut(t, n):
+    t = re.sub(r"\s+", " ", s(t)).strip()
+    return t if len(t) <= n else t[:n - 1].rstrip() + "…"
+
+
+def _struct_image(atts):
+    """L'immagine della struttura di un esperimento: PNG del «Disegna molecola» o di ChemDraw."""
+    stems = set(os.path.splitext(a["filename"])[0].lower() for a in atts
+                if os.path.splitext(a["filename"])[1].lower() in (".cdxml", ".cdx", ".mol", ".sdf"))
+    best = None
+    for a in atts:
+        st, ext = os.path.splitext(a["filename"])
+        if ext.lower() not in IMG_EXT:
+            continue
+        low = st.lower()
+        if low in stems or low.startswith("chemdraw-"):
+            best = a          # tengo l'ultima: di solito e' lo schema piu' recente
+    return best
+
+
+def _exp_digest(con, r, english=False):
+    exp = dict(r)
+    if english and (r["lang"] or "") != "en":
+        tr = con.execute("SELECT * FROM translations WHERE exp_id=?", (r["id"],)).fetchone()
+        if tr:
+            exp.update({k: tr[k] for k in ("name", "obiettivo", "procedura", "risultati", "note")})
+    dig = {"id": r["id"], "title": s(exp["name"]) or "(senza titolo)", "date": s(r["date"]),
+           "objective": _cut(exp["obiettivo"], 500), "procedure": _cut(exp["procedura"], 1100),
+           "results": _cut(exp["risultati"], 700), "notes": _cut(exp["note"], 350), "reagents": [], "data": [], "structures": []}
+    for x in ds_for(con, r["id"]):
+        p = x["payload"] or {}
+        summ = p.get("summary")
+        summ = " ".join(summ) if isinstance(summ, list) else s(summ)
+        if x["kind"] == "reag":
+            tb = p.get("table") or []
+            if len(tb) > 1:
+                for row in tb[1:]:
+                    row = list(row) + [""] * 7
+                    if s(row[1]).strip():
+                        dig["reagents"].append({"role": s(row[0]), "name": s(row[1]), "mass_mg": s(row[3]), "vol_mL": s(row[4]),
+                                                "mmol": s(row[5]), "equiv_or_yield": s(row[6])})
+            else:
+                for row in ((p.get("state") or {}).get("rows") or []):
+                    if s(row.get("name")).strip():
+                        dig["reagents"].append({"role": s(row.get("role")), "name": s(row.get("name"))})
+        if summ.strip():
+            dig["data"].append(_cut("%s: %s" % (x["title"], summ), 350))
+    atts = [dict(a) for a in con.execute("SELECT id, filename, path FROM attachments WHERE exp_id=? ORDER BY id", (r["id"],)).fetchall()]
+    for a in atts:
+        if os.path.splitext(a["filename"])[1].lower() in (".cdxml", ".cdx", ".mol", ".sdf"):
+            try:
+                with open(a["path"], "rb") as f:
+                    for m in structures_from_file(a["filename"], f.read())[:8]:
+                        if not m["problem"]:
+                            dig["structures"].append({"smiles": m["smiles"], "formula": m["formula"], "role": m["role"]})
+            except Exception:
+                pass
+    _chem_table(con)
+    for c in con.execute("SELECT role, name, iupac, smiles FROM chem_ids WHERE exp_id=?", (r["id"],)).fetchall():
+        if c["smiles"] and not any(x["smiles"] == c["smiles"] for x in dig["structures"]):
+            dig["structures"].append({"smiles": c["smiles"], "name": c["name"] or c["iupac"], "role": c["role"]})
+    dig["structures"] = dig["structures"][:10]
+    im = _struct_image(atts)
+    return dig, (im["id"] if im else None)
+
+
+SYNTH_SYSTEM = (
+    "You are an expert synthetic/medicinal chemist helping a researcher prepare a group-meeting presentation from "
+    "the entries of their electronic lab notebook. You receive a JSON list of experiments (title, date, objective, procedure, "
+    "results, notes, reagent table, data summaries, structures as SMILES with their role). "
+    "Answer ONLY with one JSON object, no prose, no markdown fences, with this shape:\n"
+    "{\"title\": str, \"subtitle\": str, \"has_sequence\": bool, "
+    "\"routes\": [{\"name\": str, \"steps\": [{\"from\": str, \"from_smiles\": str, \"to\": str, \"to_smiles\": str, "
+    "\"conditions\": str, \"yield\": str, \"exp_ids\": [int], \"failed\": bool}]}], "
+    "\"chapters\": [{\"title\": str, \"intro\": str, \"experiments\": [{\"id\": int, \"title\": str, \"reaction\": str, "
+    "\"reagents\": [str], \"conditions\": str, \"yield\": str, \"outcome\": \"ok|partial|failed|ongoing\", \"points\": [str]}]}], "
+    "\"conclusions\": [str]}\n"
+    "Rules: "
+    "1) routes = the synthetic scheme. If the experiments form a logical sequence (the product of one is the starting material "
+    "of the next) put them in order as consecutive steps of one route; independent sequences or branches become separate routes; "
+    "set has_sequence false when there is no such connection (then each reaction is its own one-step route). Repeated attempts of "
+    "the same transformation are ONE step listing all their exp_ids (failed attempts included; failed=true only if no attempt worked). "
+    "Compound names: use the labels/names the researcher uses (e.g. FM03, NG012), otherwise short names. "
+    "from_smiles/to_smiles: copy a SMILES ONLY if it is given in the data for that compound, otherwise empty string. Never invent SMILES. "
+    "conditions: short, scheme-style (e.g. 'NaBH(OAc)3, AcOH, DCE, rt, 16 h'). "
+    "2) chapters: group experiments of the same reaction type (e.g. reductive amination, Suzuki coupling, Boc deprotection) "
+    "under ONE chapter; order chapters following the synthetic sequence; every experiment id appears in exactly one chapter. "
+    "intro: 1-2 sentences on the transformation (what it does, key reagent role). For each experiment: reaction 'A → B'; "
+    "reagents as short strings with equivalents if known; points: 2-4 short bullets (max 140 characters each) summarising "
+    "what was done and observed. "
+    "3) Never invent reagents, quantities, yields or results: use only the data; leave fields empty when unknown. "
+    "Failed experiments are valuable negative feedback: describe them neutrally and give the cause only if the notes state it. "
+    "4) conclusions: 2-5 short bullets (state of the work, next steps only if stated in the data). "
+    "5) Keep every string concise, suitable for slides.")
+
+
+def _ask_json(engine, system, user):
+    fn = {"claude": ask_claude, "gemini": ask_gemini}.get(engine)
+    if not fn:
+        raise RuntimeError("Motore AI sconosciuto.")
+    text = fn(system, user, max_tokens=12000) if fn is ask_claude else fn(system, user)
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip()).strip()
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise RuntimeError("L'AI non ha restituito uno schema leggibile. Riprova.")
+    try:
+        return json.loads(m.group(0))
+    except ValueError:
+        raise RuntimeError("La risposta dell'AI e' incompleta (forse troppi esperimenti). Riprova o scegli un sottogruppo.")
+
+
+def _clean_plan(plan, digests, english=False):
+    ids = [d["id"] for d in digests]
+    title_of = {d["id"]: d["title"] for d in digests}
+    res_of = {d["id"]: d.get("results") or "" for d in digests}
+    plan = plan if isinstance(plan, dict) else {}
+    out = {"title": _cut(plan.get("title"), 120), "subtitle": _cut(plan.get("subtitle"), 200),
+           "has_sequence": bool(plan.get("has_sequence")), "routes": [], "chapters": [], "conclusions": []}
+    for rt in (plan.get("routes") or [])[:12]:
+        steps = []
+        for st in (rt.get("steps") or [])[:30] if isinstance(rt, dict) else []:
+            if not isinstance(st, dict):
+                continue
+            steps.append({"from": _cut(st.get("from"), 60), "to": _cut(st.get("to"), 60),
+                          "from_smiles": s(st.get("from_smiles"))[:400], "to_smiles": s(st.get("to_smiles"))[:400],
+                          "conditions": _cut(st.get("conditions"), 120), "yield": _cut(st.get("yield"), 30),
+                          "exp_ids": [int(i) for i in (st.get("exp_ids") or []) if str(i).isdigit() and int(i) in ids],
+                          "failed": bool(st.get("failed"))})
+        if steps:
+            out["routes"].append({"name": _cut(rt.get("name"), 80), "steps": steps})
+    seen = set()
+    for ch in (plan.get("chapters") or [])[:30]:
+        if not isinstance(ch, dict):
+            continue
+        exps = []
+        for e in ch.get("experiments") or []:
+            try:
+                eid = int(e.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if eid not in ids or eid in seen:
+                continue
+            seen.add(eid)
+            oc = s(e.get("outcome")).lower()
+            exps.append({"id": eid, "title": _cut(e.get("title") or title_of[eid], 110), "reaction": _cut(e.get("reaction"), 160),
+                         "reagents": [_cut(x, 90) for x in (e.get("reagents") or [])[:10] if s(x).strip()],
+                         "conditions": _cut(e.get("conditions"), 160), "yield": _cut(e.get("yield"), 40),
+                         "outcome": oc if oc in ("ok", "partial", "failed", "ongoing") else "",
+                         "points": [_cut(x, 170) for x in (e.get("points") or [])[:5] if s(x).strip()]})
+        if exps:
+            out["chapters"].append({"title": _cut(ch.get("title"), 90), "intro": _cut(ch.get("intro"), 400), "experiments": exps})
+    rest = [i for i in ids if i not in seen]
+    if rest:
+        out["chapters"].append({"title": "Other experiments" if english else "Altri esperimenti", "intro": "", "experiments": [
+            {"id": i, "title": title_of[i], "reaction": "", "reagents": [], "conditions": "", "yield": "", "outcome": "",
+             "points": [_cut(res_of[i], 170)] if res_of.get(i) else []}
+            for i in rest]})
+    out["conclusions"] = [_cut(x, 200) for x in (plan.get("conclusions") or [])[:6] if s(x).strip()]
+    return out
+
+
+def _synth_key(d, english):
+    return "synth:%s:%s:%s" % ("g%s" % d.get("group_id") if d.get("group_id") is not None else "p" + s(d.get("project")), "en" if english else "it",
+                               s(d.get("engine") or "claude"))
+
+
+def api_synth_plan(d):
+    """Schema di sintesi + capitoli della presentazione, preparati dall'AI a partire dagli esperimenti."""
+    english = d.get("lang") == "en"
+    con = db()
+    try:
+        title, rows = _select_exps(con, d)
+        rows = rows[:60]
+        digs, images = [], {}
+        for r in rows:
+            dg, im = _exp_digest(con, r, english)
+            digs.append(dg)
+            images[r["id"]] = im
+        sig = _hashlib.sha1(json.dumps(digs, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        con.execute("CREATE TABLE IF NOT EXISTS synth_plans(k TEXT PRIMARY KEY, sig TEXT, plan TEXT, t REAL)")
+        key = _synth_key(d, english)
+        old = con.execute("SELECT sig, plan, t FROM synth_plans WHERE k=?", (key,)).fetchone()
+    finally:
+        con.close()
+    if old and not d.get("regen"):
+        plan = json.loads(old["plan"])
+        cached, stale = True, old["sig"] != sig
+    else:
+        lang_rule = ("Write every text in English." if english else
+                     "Scrivi tutti i testi in italiano (nomi di reazioni e reagenti nella forma usata dai chimici).")
+        user = json.dumps({"group_or_project": title, "experiments": digs}, ensure_ascii=False)
+        plan = _clean_plan(_ask_json(s(d.get("engine") or "claude"), SYNTH_SYSTEM + " " + lang_rule, user), digs, english)
+        if not plan["title"]:
+            plan["title"] = title
+        con = db()
+        con.execute("CREATE TABLE IF NOT EXISTS synth_plans(k TEXT PRIMARY KEY, sig TEXT, plan TEXT, t REAL)")
+        con.execute("INSERT OR REPLACE INTO synth_plans(k,sig,plan,t) VALUES(?,?,?,?)", (key, sig, json.dumps(plan, ensure_ascii=False), time.time()))
+        con.commit()
+        con.close()
+        cached, stale = False, False
+    exps = [{"id": dg["id"], "title": dg["title"], "date": dg["date"], "image": images.get(dg["id"])} for dg in digs]
+    return {"plan": plan, "group": title, "exps": exps, "cached": cached, "stale": stale}
+
+
+# --- PowerPoint (.pptx) scritto a mano: nessuna libreria esterna
+_EMU = 914400
+_P_NS = ('xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+         'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"')
+PPT_W, PPT_H = 12192000, 6858000
+C_ACC, C_INK, C_MUT, C_BG = "5B4BC4", "1F2937", "6B7280", "F5F3FF"
+
+
+def _x(t):
+    t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s(t))
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+class _Slide(object):
+    def __init__(self, bg=None):
+        self.parts, self.imgs, self.nid, self.bg = [], [], 2, bg
+
+    def _id(self):
+        self.nid += 1
+        return self.nid
+
+    def rect(self, x, y, w, h, fill):
+        i = self._id()
+        self.parts.append('<p:sp><p:nvSpPr><p:cNvPr id="%d" name="Rect %d"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>'
+                          '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+                          '<a:solidFill><a:srgbClr val="%s"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr></p:sp>'
+                          % (i, i, x, y, w, h, fill))
+
+    def text(self, x, y, w, h, paras, anchor="t", fill=None):
+        """paras: lista di dict {runs:[(testo, {sz,b,i,color})], bullet, align, space}"""
+        i = self._id()
+        ps = []
+        for p in paras:
+            ppr = ['<a:pPr', ' algn="%s"' % p.get("align", "l")]
+            if p.get("bullet"):
+                ppr.append(' marL="285750" indent="-285750"')
+            ppr.append('>')
+            if p.get("space"):
+                ppr.append('<a:spcBef><a:spcPts val="%d"/></a:spcBef>' % int(p["space"] * 100))
+            if p.get("bullet"):
+                ppr.append('<a:buClr><a:srgbClr val="%s"/></a:buClr><a:buFont typeface="Arial"/><a:buChar char="%s"/>'
+                           % (p.get("bucolor", C_ACC), _x(p.get("buchar", "•"))))
+            else:
+                ppr.append('<a:buNone/>')
+            ppr.append('</a:pPr>')
+            runs = []
+            for txt, st in p["runs"]:
+                runs.append('<a:r><a:rPr lang="it-IT" sz="%d"%s%s dirty="0"><a:solidFill><a:srgbClr val="%s"/></a:solidFill>'
+                            '<a:latin typeface="Calibri"/><a:cs typeface="Calibri"/></a:rPr><a:t>%s</a:t></a:r>'
+                            % (int(st.get("sz", 18) * 100), ' b="1"' if st.get("b") else "", ' i="1"' if st.get("i") else "",
+                               st.get("color", C_INK), _x(txt)))
+            ps.append("<a:p>%s%s</a:p>" % ("".join(ppr), "".join(runs) or '<a:endParaRPr lang="it-IT" dirty="0"/>'))
+        fl = '<a:solidFill><a:srgbClr val="%s"/></a:solidFill>' % fill if fill else '<a:noFill/>'
+        self.parts.append('<p:sp><p:nvSpPr><p:cNvPr id="%d" name="Testo %d"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>'
+                          '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>%s</p:spPr>'
+                          '<p:txBody><a:bodyPr wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="%s"><a:normAutofit/></a:bodyPr>'
+                          '<a:lstStyle/>%s</p:txBody></p:sp>' % (i, i, x, y, w, h, fl, anchor, "".join(ps)))
+
+    def image(self, data, x, y, w, h):
+        """Immagine contenuta nel riquadro (x,y,w,h), proporzioni rispettate, centrata."""
+        info = img_info(data)
+        if not info:
+            return
+        iw, ih = info[0], info[1]
+        k = min(w / float(iw), h / float(ih))
+        cw, chh = int(iw * k), int(ih * k)
+        ext = "png" if data[:4] == b"\x89PNG" else "jpeg"
+        self.imgs.append((data, ext))
+        rid = "rId%d" % (len(self.imgs) + 1)
+        i = self._id()
+        self.parts.append('<p:pic><p:nvPicPr><p:cNvPr id="%d" name="Immagine %d"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
+                          '<p:blipFill><a:blip r:embed="%s"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>'
+                          '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+                          % (i, i, rid, x + (w - cw) // 2, y + (h - chh) // 2, cw, chh))
+
+    def xml(self):
+        bg = ('<p:bg><p:bgPr><a:solidFill><a:srgbClr val="%s"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>' % self.bg) if self.bg else ""
+        return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<p:sld %s><p:cSld>%s<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/>'
+                '<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/>'
+                '<a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>%s</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>'
+                % (_P_NS, bg, "".join(self.parts)))
+
+
+_PPT_THEME = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Diario">'
+              '<a:themeElements><a:clrScheme name="Diario"><a:dk1><a:srgbClr val="1F2937"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+              '<a:dk2><a:srgbClr val="312E81"/></a:dk2><a:lt2><a:srgbClr val="F5F3FF"/></a:lt2><a:accent1><a:srgbClr val="5B4BC4"/></a:accent1>'
+              '<a:accent2><a:srgbClr val="059669"/></a:accent2><a:accent3><a:srgbClr val="D97706"/></a:accent3><a:accent4><a:srgbClr val="B91C1C"/></a:accent4>'
+              '<a:accent5><a:srgbClr val="2563EB"/></a:accent5><a:accent6><a:srgbClr val="6B7280"/></a:accent6><a:hlink><a:srgbClr val="2563EB"/></a:hlink>'
+              '<a:folHlink><a:srgbClr val="7C3AED"/></a:folHlink></a:clrScheme><a:fontScheme name="Diario"><a:majorFont><a:latin typeface="Calibri"/>'
+              '<a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>'
+              '</a:fontScheme><a:fmtScheme name="Diario"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+              '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
+              '<a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/>'
+              '</a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst>'
+              '<a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle>'
+              '</a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+              '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/>'
+              '<a:extraClrSchemeLst/></a:theme>')
+_PPT_EMPTY_TREE = ('<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/>'
+                   '<a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree>')
+_PPT_MASTER = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<p:sldMaster %s><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>%s</p:cSld>'
+               '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" '
+               'accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/>'
+               '</p:sldLayoutIdLst><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="3200"/></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr>'
+               '<a:defRPr sz="1800"/></a:lvl1pPr></p:bodyStyle><p:otherStyle><a:lvl1pPr><a:defRPr sz="1800"/></a:lvl1pPr></p:otherStyle></p:txStyles>'
+               '</p:sldMaster>') % (_P_NS, _PPT_EMPTY_TREE)
+_PPT_LAYOUT = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<p:sldLayout %s type="blank" preserve="1"><p:cSld name="Vuota">%s</p:cSld>'
+               '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>') % (_P_NS, _PPT_EMPTY_TREE)
+
+
+def write_pptx(slides, title="Presentazione", author=""):
+    import zipfile
+    import io as _io
+    R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    buf = _io.BytesIO()
+    z = zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED)
+    ct = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+          '<Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/>'
+          '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+          '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
+          '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
+          '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
+          '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+          '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>']
+    for n in range(1, len(slides) + 1):
+        ct.append('<Override PartName="/ppt/slides/slide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' % n)
+    ct.append("</Types>")
+    z.writestr("[Content_Types].xml", "".join(ct))
+    z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Type="%s/officeDocument" Target="ppt/presentation.xml"/>'
+               '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
+               '<Relationship Id="rId3" Type="%s/extended-properties" Target="docProps/app.xml"/></Relationships>' % (R, R))
+    now = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    z.writestr("docProps/core.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+               'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+               '<dc:title>%s</dc:title><dc:creator>%s</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">%s</dcterms:created>'
+               '<dcterms:modified xsi:type="dcterms:W3CDTF">%s</dcterms:modified></cp:coreProperties>' % (_x(title), _x(author), now, now))
+    z.writestr("docProps/app.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+               '<Application>Diario del Ricercatore</Application><Slides>%d</Slides></Properties>' % len(slides))
+    pres = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<p:presentation %s saveSubsetFonts="1"><p:sldMasterIdLst>'
+            '<p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>' % _P_NS]
+    prels = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+             '<Relationship Id="rId1" Type="%s/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
+             '<Relationship Id="rId2" Type="%s/theme" Target="theme/theme1.xml"/>' % (R, R)]
+    for n in range(1, len(slides) + 1):
+        pres.append('<p:sldId id="%d" r:id="rId%d"/>' % (255 + n, n + 2))
+        prels.append('<Relationship Id="rId%d" Type="%s/slide" Target="slides/slide%d.xml"/>' % (n + 2, R, n))
+    pres.append('</p:sldIdLst><p:sldSz cx="%d" cy="%d"/><p:notesSz cx="6858000" cy="9144000"/><p:defaultTextStyle><a:lvl1pPr>'
+                '<a:defRPr sz="1800"/></a:lvl1pPr></p:defaultTextStyle></p:presentation>' % (PPT_W, PPT_H))
+    prels.append("</Relationships>")
+    z.writestr("ppt/presentation.xml", "".join(pres))
+    z.writestr("ppt/_rels/presentation.xml.rels", "".join(prels))
+    z.writestr("ppt/theme/theme1.xml", _PPT_THEME)
+    z.writestr("ppt/slideMasters/slideMaster1.xml", _PPT_MASTER)
+    z.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Type="%s/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+               '<Relationship Id="rId2" Type="%s/theme" Target="../theme/theme1.xml"/></Relationships>' % (R, R))
+    z.writestr("ppt/slideLayouts/slideLayout1.xml", _PPT_LAYOUT)
+    z.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Type="%s/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>' % R)
+    mcount = 0
+    for n, sl in enumerate(slides, 1):
+        z.writestr("ppt/slides/slide%d.xml" % n, sl.xml())
+        rels = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="%s/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>' % R]
+        for k, (data, ext) in enumerate(sl.imgs, 2):
+            mcount += 1
+            z.writestr("ppt/media/image%d.%s" % (mcount, ext), data)
+            rels.append('<Relationship Id="rId%d" Type="%s/image" Target="../media/image%d.%s"/>' % (k, R, mcount, ext))
+        rels.append("</Relationships>")
+        z.writestr("ppt/slides/_rels/slide%d.xml.rels" % n, "".join(rels))
+    z.close()
+    return buf.getvalue()
+
+
+def _emu(cm):
+    return int(cm * 360000)
+
+
+PPT_TXT = {
+    "it": {"scheme": "Schema di sintesi", "scheme_ind": "Reazioni svolte (non collegate in sequenza)", "chapter": "Capitolo",
+           "reagents": "Reagenti", "conditions": "Condizioni", "yield": "Resa", "concl": "Conclusioni", "exps": "esperimenti",
+           "ok": "Riuscita", "partial": "Riuscita in parte", "failed": "Non riuscita: feedback negativo", "ongoing": "In corso",
+           "made": "Preparata con il Diario del Ricercatore", "sum": "In questo capitolo"},
+    "en": {"scheme": "Synthetic scheme", "scheme_ind": "Reactions performed (not in sequence)", "chapter": "Chapter",
+           "reagents": "Reagents", "conditions": "Conditions", "yield": "Yield", "concl": "Conclusions", "exps": "experiments",
+           "ok": "Successful", "partial": "Partly successful", "failed": "Not successful: negative feedback", "ongoing": "Ongoing",
+           "made": "Made with the Researcher's Diary", "sum": "In this chapter"},
+}
+OUTCOME_COL = {"ok": "059669", "partial": "D97706", "failed": "B91C1C", "ongoing": "2563EB"}
+
+
+def _footer(sl, n, label):
+    sl.text(_emu(1.2), _emu(18.1), _emu(20), _emu(0.8), [{"runs": [(label, {"sz": 10, "color": "9CA3AF"})]}])
+    sl.text(_emu(29.5), _emu(18.1), _emu(3), _emu(0.8), [{"runs": [(str(n), {"sz": 10, "color": "9CA3AF"})], "align": "r"}])
+
+
+def _title_bar(sl, title, kicker=""):
+    sl.rect(0, 0, PPT_W, _emu(0.25), C_ACC)
+    if kicker:
+        sl.text(_emu(1.2), _emu(0.8), _emu(31), _emu(0.9), [{"runs": [(kicker, {"sz": 13, "b": True, "color": C_ACC})]}])
+    sl.text(_emu(1.2), _emu(1.5 if kicker else 1.0), _emu(31), _emu(1.9), [{"runs": [(title, {"sz": 30 if len(title) < 60 else 24, "b": True})]}], anchor="t")
+
+
+def build_synth_pptx(plan, exps, scheme_pngs, lang, group, author):
+    T = PPT_TXT["en" if lang == "en" else "it"]
+    info = {e["id"]: e for e in exps}
+    label = (plan.get("title") or group)
+    slides = []
+    # 1) titolo
+    sl = _Slide(bg="312E81")
+    sl.rect(0, _emu(12.6), PPT_W, _emu(0.12), "A5B4FC")
+    sl.text(_emu(2), _emu(4.2), _emu(30), _emu(5.2), [{"runs": [(label, {"sz": 40 if len(label) < 50 else 32, "b": True, "color": "FFFFFF"})]}], anchor="b")
+    sub = plan.get("subtitle") or group
+    dates = [e["date"] for e in exps if e.get("date")]
+    meta = "%d %s" % (len(exps), T["exps"]) + (" · %s – %s" % (dates[0], dates[-1]) if len(dates) > 1 else (" · " + dates[0] if dates else ""))
+    sl.text(_emu(2), _emu(9.6), _emu(30), _emu(2.8), [{"runs": [(sub, {"sz": 20, "color": "E0E7FF"})]},
+                                                       {"runs": [(meta, {"sz": 14, "color": "C7D2FE"})], "space": 8}])
+    sl.text(_emu(2), _emu(13.3), _emu(30), _emu(2.4), [{"runs": [(author, {"sz": 18, "b": True, "color": "FFFFFF"})]},
+                                                        {"runs": [(datetime.date.today().strftime("%d/%m/%Y"), {"sz": 14, "color": "C7D2FE"})]}])
+    slides.append(sl)
+    # 2) schema
+    for k, png in enumerate(scheme_pngs):
+        sl = _Slide()
+        _title_bar(sl, T["scheme"] if plan.get("has_sequence") else T["scheme_ind"],
+                   "%d/%d" % (k + 1, len(scheme_pngs)) if len(scheme_pngs) > 1 else "")
+        sl.image(png, _emu(1.2), _emu(3.6), _emu(31.4), _emu(14.0))
+        slides.append(sl)
+    # 3) capitoli
+    for ci, ch in enumerate(plan.get("chapters") or [], 1):
+        sl = _Slide(bg=C_BG)
+        sl.rect(0, 0, _emu(0.6), PPT_H, C_ACC)
+        sl.text(_emu(2.4), _emu(3.2), _emu(29), _emu(1.2), [{"runs": [("%s %d" % (T["chapter"], ci), {"sz": 18, "b": True, "color": C_ACC})]}])
+        sl.text(_emu(2.4), _emu(4.4), _emu(29), _emu(3.4), [{"runs": [(ch["title"], {"sz": 36, "b": True})]}])
+        paras = []
+        if ch.get("intro"):
+            paras.append({"runs": [(ch["intro"], {"sz": 18, "color": "374151"})]})
+        paras.append({"runs": [(T["sum"] + ":", {"sz": 14, "b": True, "color": C_MUT})], "space": 14})
+        for e in ch["experiments"][:12]:
+            oc = e.get("outcome")
+            paras.append({"runs": [(e["title"], {"sz": 14, "color": C_INK})] + ([("  ·  " + T[oc], {"sz": 12, "color": OUTCOME_COL[oc]})] if oc else []),
+                          "bullet": True})
+        if len(ch["experiments"]) > 12:
+            paras.append({"runs": [("… +%d" % (len(ch["experiments"]) - 12), {"sz": 13, "color": C_MUT})]})
+        sl.text(_emu(2.4), _emu(8.0), _emu(29), _emu(9.6), paras)
+        slides.append(sl)
+        for e in ch["experiments"]:
+            sl = _Slide()
+            ex = info.get(e["id"], {})
+            _title_bar(sl, e["title"], "%s %d · %s" % (T["chapter"], ci, ch["title"]))
+            line = []
+            if ex.get("date"):
+                line.append((ex["date"], {"sz": 13, "color": C_MUT}))
+            if e.get("outcome"):
+                line.append(("   ●  " + T[e["outcome"]], {"sz": 13, "b": True, "color": OUTCOME_COL[e["outcome"]]}))
+            img = ex.get("_img")
+            colw = _emu(18.4) if img else _emu(31.2)
+            paras = []
+            if line:
+                paras.append({"runs": line})
+            if e.get("reaction"):
+                paras.append({"runs": [(e["reaction"], {"sz": 20, "b": True, "color": "312E81"})], "space": 10})
+            body = []
+            if e.get("reagents"):
+                body.append({"runs": [(T["reagents"] + ": ", {"b": True}), (", ".join(e["reagents"]), {})], "bullet": True})
+            if e.get("conditions"):
+                body.append({"runs": [(T["conditions"] + ": ", {"b": True}), (e["conditions"], {})], "bullet": True})
+            if e.get("yield"):
+                body.append({"runs": [(T["yield"] + ": ", {"b": True}), (e["yield"], {})], "bullet": True})
+            for p in e.get("points") or []:
+                body.append({"runs": [(p, {})], "bullet": True, "buchar": "–", "bucolor": C_MUT})
+            total = sum(len(t) for b in body for t, _ in b["runs"])
+            sz = 18 if total < 380 else 16 if total < 560 else 14 if total < 800 else 12
+            for b in body:
+                b["space"] = 6
+                b["runs"] = [(t, dict(st, sz=sz)) for t, st in b["runs"]]
+            sl.text(_emu(1.2), _emu(3.7), colw, _emu(14.0), paras + body)
+            if img:
+                sl.rect(_emu(20.2), _emu(3.9), _emu(12.4), _emu(13.2), "F9FAFB")
+                sl.image(img, _emu(20.6), _emu(4.3), _emu(11.6), _emu(12.4))
+            _footer(sl, len(slides) + 1, label)
+            slides.append(sl)
+    # 4) conclusioni
+    if plan.get("conclusions"):
+        sl = _Slide()
+        _title_bar(sl, T["concl"])
+        sl.text(_emu(1.2), _emu(3.8), _emu(31), _emu(13.5), [{"runs": [(c, {"sz": 22})], "bullet": True, "space": 12} for c in plan["conclusions"]])
+        sl.text(_emu(1.2), _emu(17.2), _emu(31), _emu(0.9), [{"runs": [(T["made"], {"sz": 11, "color": "9CA3AF"})]}])
+        _footer(sl, len(slides) + 1, label)
+        slides.append(sl)
+    return write_pptx(slides, label, author), len(slides)
+
+
+def api_synth_pptx(d):
+    plan = d.get("plan")
+    if not isinstance(plan, dict) or not plan.get("chapters"):
+        raise RuntimeError("Prima crea lo schema.")
+    english = d.get("lang") == "en"
+    con = db()
+    try:
+        group, rows = _select_exps(con, d)
+        exps, digs = [], []
+        for r in rows[:60]:
+            digs.append({"id": r["id"], "title": s(r["name"]) or "(senza titolo)"})
+            atts = [dict(a) for a in con.execute("SELECT id, filename, path FROM attachments WHERE exp_id=? ORDER BY id", (r["id"],)).fetchall()]
+            im = _struct_image(atts)
+            data = None
+            if im:
+                try:
+                    with open(im["path"], "rb") as f:
+                        data = f.read()
+                except OSError:
+                    data = None
+            exps.append({"id": r["id"], "date": s(r["date"]), "_img": data})
+    finally:
+        con.close()
+    pngs = []
+    for b in (d.get("schemes") or [])[:6]:
+        try:
+            raw = _b64.b64decode(s(b))
+        except Exception:
+            continue
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            pngs.append(raw)
+    plan = _clean_plan(plan, digs, english)
+    data, n_slides = build_synth_pptx(plan, exps, pngs, "en" if english else "it", group, owner_name())
+    out_dir = os.path.join(DOC_DIR, "_Riepiloghi")
+    os.makedirs(out_dir, exist_ok=True)
+    name = safe_name(group)[:80] + (" - presentation.pptx" if english else " - presentazione.pptx")
+    path = os.path.join(out_dir, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    if pngs:
+        with open(os.path.join(out_dir, safe_name(group)[:80] + (" - synthetic scheme.png" if english else " - schema di sintesi.png")), "wb") as f:
+            f.write(pngs[0])
+    drive = False
+    if sync_base():
+        try:
+            mirror_docs_to_drive(drive_root())
+            drive = True
+        except OSError:
+            pass
+    try:
+        open_path(path)
+    except OSError:
+        pass
+    return {"file": name, "folder": os.path.relpath(out_dir, APP_DIR), "slides": n_slides, "drive": drive}
+
+
+def api_synth_scheme(d):
+    """Salva lo schema di sintesi (PNG disegnato nella pagina) nella cartella dei riepiloghi."""
+    try:
+        raw = _b64.b64decode(s(d.get("png")))
+    except Exception:
+        raw = b""
+    if raw[:8] != b"\x89PNG\r\n\x1a\n" or len(raw) > 30000000:
+        raise RuntimeError("Immagine dello schema non valida.")
+    con = db()
+    try:
+        group, _rows = _select_exps(con, d)
+    finally:
+        con.close()
+    out_dir = os.path.join(DOC_DIR, "_Riepiloghi")
+    os.makedirs(out_dir, exist_ok=True)
+    name = safe_name(group)[:80] + (" - synthetic scheme.png" if d.get("lang") == "en" else " - schema di sintesi.png")
+    path = os.path.join(out_dir, name)
+    with open(path, "wb") as f:
+        f.write(raw)
+    if sync_base():
+        try:
+            mirror_docs_to_drive(drive_root())
+        except OSError:
+            pass
+    try:
+        reveal_path(path)
+    except Exception:
+        pass
+    return {"file": name, "folder": os.path.relpath(out_dir, APP_DIR)}
+
+
 # ---------------- Editor di strutture (JSME) ----------------
 JSME_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jsme")
 JSME_CDN = "https://jsme-editor.github.io/dist/jsme/jsme.nocache.js"
@@ -4941,6 +5557,7 @@ ROUTES = {
     "/api/delete": api_delete, "/api/att_open": api_att_open, "/api/att_reveal": api_att_reveal,
     "/api/att_delete": api_att_delete, "/api/clip_paste": api_clip_paste, "/api/docs_reorganize": api_docs_reorganize, "/api/docs_open": api_docs_open, "/api/translate": api_translate, "/api/tr_save": api_tr_save, "/api/merge": api_merge, "/api/lab_get": api_lab_get, "/api/multi_info": api_multi_info, "/api/device_name": api_device_name, "/api/link_diary": api_link_diary, "/api/sync_ver": api_sync_ver, "/api/lab_thread": api_lab_thread, "/api/lab_send": api_lab_send, "/api/msg_thread": api_msg_thread, "/api/msg_send": api_msg_send, "/api/msg_status": api_msg_status, "/api/lab_name": api_lab_name, "/api/lab_add": api_lab_add, "/api/lab_remove": api_lab_remove, "/api/lab_exp": api_lab_exp, "/api/lab_seen": api_lab_seen, "/api/lab_open": api_lab_open, "/api/pick_folder": api_pick_folder, "/api/ui_lang": api_ui_lang, "/api/update_check": api_update_check, "/api/update_apply": api_update_apply, "/api/shortcut": api_shortcut, "/api/projects": api_projects, "/api/ping": api_ping, "/api/quit": api_quit, "/api/sector_set": api_sector_set,
     "/api/chem_detect": api_chem_detect, "/api/chem_identify": api_chem_identify, "/api/chem_image": api_chem_image, "/api/chem_search": api_chem_search,
+    "/api/synth_plan": api_synth_plan, "/api/synth_pptx": api_synth_pptx, "/api/synth_scheme": api_synth_scheme,
     "/api/ds_list": api_ds_list, "/api/ds_save": api_ds_save, "/api/ds_delete": api_ds_delete, "/api/ai": api_ai, "/api/key_status": api_key_status,
     "/api/set_keys": api_set_keys, "/api/export": api_export,
     "/api/chemdraw_open": api_chemdraw_open, "/api/chemdraw_set": api_chemdraw_set,
@@ -5402,6 +6019,10 @@ select.aichip{background:#fff;border-color:var(--line);font-size:12.5px;color:va
 .rxhit a{color:var(--b,#2563EB);font-weight:600;text-decoration:none}.rxhit a:hover{text-decoration:underline}
 .rxbadge{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:99px;background:#F3F4F6;color:#4B5563;font-size:11.5px;font-weight:600}
 .rxbadge.ok{background:#D1FAE5;color:#065F46}
+.synprev{display:flex;flex-direction:column;gap:10px;border:1px solid var(--line,#E5E7EB);border-radius:12px;padding:10px;background:#fff;overflow-x:auto}
+.synprev svg{max-width:100%;height:auto;display:block;margin:0 auto}
+.synout{display:flex;flex-direction:column;gap:10px}.synul{margin:6px 0 0 18px;padding:0;font-size:13px}.synul li{margin:2px 0}
+.rxbadge.bad{background:#FEE2E2;color:#991B1B}
 </style>
 </head>
 <body>
@@ -5433,6 +6054,7 @@ select.aichip{background:#fff;border-color:var(--line);font-size:12.5px;color:va
     <button class="btn ghost" id="btnSector">🧭 Settore</button>
     <button class="btn ghost" id="btnSync" title="Salva Word e copia di sicurezza nella cartella di Google Drive">☁️ Sincronizza con Drive</button>
     <button class="btn ghost" id="btnMerge" title="Crea un unico Word con tutti gli esperimenti di un gruppo o di un progetto">📚 Documento di progetto</button>
+    <button class="btn ghost" id="btnSynth" title="Con l'AI: schema delle reazioni svolte e presentazione PowerPoint del gruppo o del progetto">🧭 Schema e presentazione</button>
     <button class="btn ghost" id="btnDocs" title="Apre la cartella con i Word e gli allegati, ordinati per gruppo e sottogruppo">📂 Cartella documenti</button>
     <button class="btn ghost" id="btnReorg" title="Rimette in ordine tutti i documenti gia' esistenti (gruppo / sottogruppo / esperimento). Non cancella nulla.">🗂️ Riordina documenti</button>
     <button class="btn ghost" id="btnUiLang" title="Change the interface language / Cambia la lingua dell'interfaccia">🌐 English</button>
@@ -6150,6 +6772,35 @@ const EN_PAIRS = [
 ["Comandi rapidi: cerca un esperimento o un comando", "Quick commands: search an experiment or a command"],
 ["Salva (⌘S / Ctrl+S). Il Diario salva comunque da solo mentre scrivi.", "Save (⌘S / Ctrl+S). The Diary also saves by itself while you write."],
 ["📎 Allegati", "📎 Attachments"],
+["🧭 Schema e presentazione", "🧭 Scheme and presentation"],
+["Schema e presentazione", "Scheme and presentation"],
+["🧭  Schema e presentazione…", "🧭  Scheme and presentation…"],
+["Con l'AI: schema delle reazioni svolte e presentazione PowerPoint del gruppo o del progetto", "With AI: scheme of the reactions performed and a PowerPoint presentation of the group or project"],
+["🧭 Schema di sintesi e presentazione", "🧭 Synthetic scheme and presentation"],
+["L'AI legge gli esperimenti del gruppo o del progetto e ricostruisce la sequenza delle reazioni (se c'è) in uno schema. Su richiesta crea una presentazione PowerPoint: le reazioni dello stesso tipo finiscono in un unico capitolo, con reagenti, condizioni, resa ed esito di ogni esperimento (anche quelli non riusciti). Usa solo i dati scritti nel Diario: controlla sempre il risultato.", "The AI reads the experiments of the group or project and rebuilds the sequence of reactions (if there is one) as a scheme. On request it creates a PowerPoint presentation: reactions of the same type go into one chapter, with reagents, conditions, yield and outcome of each experiment (failed ones included). It only uses data written in the Diary: always check the result."],
+["🧭 Crea lo schema", "🧭 Create the scheme"],
+["⏳ L'AI legge gli esperimenti e prepara schema e capitoli… (può richiedere fino a un minuto)", "⏳ The AI is reading the experiments and preparing scheme and chapters… (it may take up to a minute)"],
+["⏳ Disegno lo schema…", "⏳ Drawing the scheme…"],
+["⚠️ Alcuni esperimenti sono cambiati dopo l'ultima volta: premi «↻ Rifai con l'AI» per aggiornare.", "⚠️ Some experiments changed since last time: press «↻ Redo with AI» to update."],
+["Schema già preparato in precedenza (nessuna nuova richiesta all'AI).", "Scheme prepared earlier (no new request to the AI)."],
+["🧭 Schema di sintesi", "🧭 Synthetic scheme"],
+["🧭 Reazioni svolte (non collegate in sequenza)", "🧭 Reactions performed (not in sequence)"],
+["📑 Capitoli della presentazione", "📑 Chapters of the presentation"],
+["riuscita", "successful"],
+["riuscita in parte", "partly successful"],
+["non riuscita", "not successful"],
+["in corso", "ongoing"],
+["⏳ Creo la presentazione…", "⏳ Creating the presentation…"],
+["✅ Presentazione creata", "✅ Presentation created"],
+["📊 Crea la presentazione PowerPoint", "📊 Create the PowerPoint presentation"],
+["💾 Salva lo schema (PNG)", "💾 Save the scheme (PNG)"],
+["↻ Rifai con l'AI", "↻ Redo with AI"],
+["Per preparare schema e presentazione serve la chiave API di ", "Preparing scheme and presentation needs the API key of "],
+["L'AI non ha restituito uno schema leggibile. Riprova.", "The AI did not return a readable scheme. Try again."],
+["La risposta dell'AI e' incompleta (forse troppi esperimenti). Riprova o scegli un sottogruppo.", "The AI answer is incomplete (maybe too many experiments). Try again or choose a subgroup."],
+["Non ci sono esperimenti in questo gruppo o progetto.", "There are no experiments in this group or project."],
+["Prima crea lo schema.", "Create the scheme first."],
+["Immagine dello schema non valida.", "Invalid scheme image."],
 ["🔎 Reazione già fatta?", "🔎 Reaction already done?"],
 ["Reazione già fatta?", "Reaction already done?"],
 ["chimica", "chemistry"],
@@ -6456,6 +7107,7 @@ function renderGroup(g, arch) {
       ["🧪  Nuovo esperimento in questo gruppo", () => newExp(g.id)],
       ["📁  Nuovo sottogruppo", () => newGroup(g.id)],
       ["📚  Unisci tutto in un documento…", () => openMerge(g.id)],
+      ["🧭  Schema e presentazione…", () => openSynth(g.id).catch(fail)],
       ["✎  Rinomina", () => renameGroup(g)],
       ["📦  Archivia (scompare dall'elenco)", () => archiveGroup(g)],
       ["🗑  Elimina il gruppo…", () => deleteGroup(g), true]];
@@ -7037,6 +7689,7 @@ function openPalette() {
     ["＋", "Aggiungi file", btn("btnAdd"), "allegati"],
     ["🏛️", "Laboratorio", btn("btnLab"), ""],
     ["📚", "Documento di progetto", btn("btnMerge"), "documenti"],
+    ["🧭", "Schema e presentazione", btn("btnSynth"), "documenti"],
     ["📂", "Cartella documenti", btn("btnDocs"), "documenti"],
     ["☁️", "Sincronizza con Drive", btn("btnSync"), "documenti"],
     ["🗂️", "Riordina documenti", btn("btnReorg"), "documenti"],
@@ -7610,6 +8263,193 @@ async function openRxnSearch() {
     if (d.notes.length) notesBox.textContent = d.notes.join(" ");
     rows.forEach(r => { if (r.input.value.trim()) identify(r); });
   } catch (e) { rowsBox.innerHTML = ""; rowsBox.append(h("div", { class: "rxwarn" }, "⚠️ " + e.message)); addRow({ role: "Reagente" }, false); }
+}
+
+// ---------- Schema di sintesi e presentazione PowerPoint ----------
+async function depictSmiles(list) {
+  const out = {}, todo = Array.from(new Set(list.filter(Boolean)));
+  if (!todo.length) return out;
+  try { await loadJsme(); } catch (e) { return out; }
+  const id = "jsmedepict" + Date.now();
+  const box = h("div", { id, style: "position:fixed;left:-10000px;top:0;width:280px;height:210px" });
+  document.body.append(box);
+  try {
+    const ap = new JSApplet.JSME(id, "280px", "210px", { options: "depict,noxbutton,nostar,nozoom" });
+    await new Promise(r => setTimeout(r, 250));
+    for (const sm of todo) {
+      try {
+        ap.readGenericMolecularInput(sm);
+        await new Promise(r => setTimeout(r, 40));
+        const svg = ap.getMolecularAreaGraphicsString ? ap.getMolecularAreaGraphicsString() : "";
+        if (svg && /<svg/i.test(svg)) out[sm] = svg;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  box.remove();
+  return out;
+}
+function nestSvg(svg, x, y, w, hh) {
+  try {
+    const doc = new DOMParser().parseFromString(svg.replace(/^<\?xml[^>]*>\s*/, ""), "image/svg+xml");
+    const r = doc.documentElement;
+    if (!r || r.nodeName.toLowerCase() !== "svg") return "";
+    if (!r.getAttribute("viewBox")) {
+      const W = parseFloat(r.getAttribute("width")) || 280, H = parseFloat(r.getAttribute("height")) || 210;
+      r.setAttribute("viewBox", "0 0 " + W + " " + H);
+    }
+    // via la maniglia blu di JSME e il riquadro attorno: tengo solo la molecola, ritagliata stretta
+    r.querySelectorAll('polygon[fill="blue"]').forEach(e => e.remove());
+    const g = r.querySelector("g"), m = g && /scale\(([\d.eE+-]+)/.exec(g.getAttribute("transform") || "");
+    const sc = m ? parseFloat(m[1]) : 1, xs = [], ys = [];
+    const pts = str => { const n = (str || "").match(/-?[\d.]+(?:e-?\d+)?/gi) || []; for (let i = 0; i + 1 < n.length; i += 2) { xs.push(+n[i]); ys.push(+n[i + 1]); } };
+    r.querySelectorAll("line").forEach(l => { xs.push(+l.getAttribute("x1"), +l.getAttribute("x2")); ys.push(+l.getAttribute("y1"), +l.getAttribute("y2")); });
+    r.querySelectorAll("text").forEach(t => { const x = +t.getAttribute("x"), y = +t.getAttribute("y"), fs = parseFloat(t.getAttribute("font-size")) || 300; xs.push(x, x + fs * 0.62 * t.textContent.length); ys.push(y - fs, y + fs * 0.25); });
+    r.querySelectorAll("polygon,polyline").forEach(e => pts(e.getAttribute("points")));
+    r.querySelectorAll("path").forEach(e => pts(e.getAttribute("d")));
+    const ok = v => v.filter(n => isFinite(n));
+    const X1 = ok(xs), Y1 = ok(ys);
+    if (X1.length && Y1.length) {
+      const pad = 200, x0 = Math.min.apply(null, X1) - pad, y0 = Math.min.apply(null, Y1) - pad, x9 = Math.max.apply(null, X1) + pad, y9 = Math.max.apply(null, Y1) + pad;
+      r.setAttribute("viewBox", [x0 * sc, y0 * sc, (x9 - x0) * sc, (y9 - y0) * sc].map(v => v.toFixed(2)).join(" "));
+    }
+    r.setAttribute("x", x); r.setAttribute("y", y); r.setAttribute("width", w); r.setAttribute("height", hh);
+    r.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    return new XMLSerializer().serializeToString(r);
+  } catch (e) { return ""; }
+}
+function wrapTxt(t, n, max) {
+  const words = String(t || "").split(/\s+/).filter(Boolean), lines = [];
+  let cur = "";
+  words.forEach(w => { if ((cur + " " + w).trim().length > n && cur) { lines.push(cur); cur = w; } else cur = (cur + " " + w).trim(); });
+  if (cur) lines.push(cur);
+  if (lines.length > max) { lines.length = max; lines[max - 1] = lines[max - 1].replace(/.{0,2}$/, "") + "…"; }
+  return lines;
+}
+// Disegna lo schema: ogni via e' una catena composto → freccia (condizioni sopra, resa sotto) → composto, a righe di 3.
+function schemeSVGs(plan, pics) {
+  const X = t => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const NW = 210, AW = 185, PER = 3, PAD = 26, PIC_H = 150;
+  const blocks = [];   // un blocco = titolo della via + righe
+  (plan.routes || []).forEach(rt => {
+    const chains = []; let ch = null;
+    (rt.steps || []).forEach(st => {
+      if (!ch || ch.nodes[ch.nodes.length - 1].name !== st.from) { ch = { nodes: [{ name: st.from, smiles: st.from_smiles }], arrows: [] }; chains.push(ch); }
+      ch.arrows.push(st); ch.nodes.push({ name: st.to, smiles: st.to_smiles });
+    });
+    const rows = [];
+    chains.forEach(c => {
+      for (let i = 0; i < c.nodes.length - 1; i += PER - 1) {
+        rows.push({ nodes: c.nodes.slice(i, i + PER), arrows: c.arrows.slice(i, i + PER - 1) });
+      }
+      if (c.nodes.length === 1) rows.push({ nodes: c.nodes, arrows: [] });
+    });
+    blocks.push({ name: rt.name, rows });
+  });
+  const many = blocks.length > 1;
+  const rowH = r => (r.nodes.some(n => pics[n.smiles]) ? PIC_H + 44 : 62) + 54;
+  const pages = []; let page = [], hsum = 0;
+  blocks.forEach(b => b.rows.forEach((r, i) => {
+    const hh = rowH(r) + (i === 0 && (many || b.name) ? 28 : 0);
+    if (page.length && (hsum + hh > 640 || page.length >= 3)) { pages.push(page); page = []; hsum = 0; }
+    page.push({ r, title: i === 0 && (many || b.name) ? b.name : "", hh }); hsum += hh;
+  }));
+  if (page.length) pages.push(page);
+  return pages.map(pg => {
+    const W = PAD * 2 + Math.max.apply(null, pg.map(p => p.r.nodes.length * NW + (p.r.nodes.length - 1) * AW));
+    const H = PAD * 2 + pg.reduce((a, p) => a + p.hh, 0);
+    let s = '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '" font-family="Helvetica,Arial,sans-serif"><rect width="100%" height="100%" fill="#fff"/>';
+    let y = PAD;
+    pg.forEach(p => {
+      if (p.title) { s += '<text x="' + PAD + '" y="' + (y + 16) + '" font-size="14" font-weight="700" fill="#5B4BC4">' + X(p.title) + "</text>"; y += 28; }
+      const r = p.r, tall = r.nodes.some(n => pics[n.smiles]);
+      const boxH = tall ? PIC_H + 44 : 62, top = y + 44, mid = top + (tall ? PIC_H / 2 : boxH / 2);
+      r.nodes.forEach((n, i) => {
+        const x = PAD + i * (NW + AW);
+        const pic = pics[n.smiles];
+        if (pic) {
+          s += nestSvg(pic, x, top, NW, PIC_H);
+          wrapTxt(n.name, 26, 2).forEach((l, k) => { s += '<text x="' + (x + NW / 2) + '" y="' + (top + PIC_H + 18 + k * 15) + '" text-anchor="middle" font-size="13" font-weight="700" fill="#1F2937">' + X(l) + "</text>"; });
+        } else {
+          const by = tall ? mid - 31 : top;
+          s += '<rect x="' + x + '" y="' + by + '" width="' + NW + '" height="62" rx="10" fill="#F5F3FF" stroke="#C4B5FD"/>';
+          const ls = wrapTxt(n.name, 22, 2);
+          ls.forEach((l, k) => { s += '<text x="' + (x + NW / 2) + '" y="' + (by + 31 + 5 + (k - (ls.length - 1) / 2) * 17) + '" text-anchor="middle" font-size="15" font-weight="700" fill="#1F2937">' + X(l) + "</text>"; });
+        }
+        if (i < r.arrows.length) {
+          const a = r.arrows[i], x1 = x + NW + 10, x2 = x + NW + AW - 10, col = a.failed ? "#B91C1C" : "#374151";
+          s += '<line x1="' + x1 + '" y1="' + mid + '" x2="' + (x2 - 8) + '" y2="' + mid + '" stroke="' + col + '" stroke-width="2"' + (a.failed ? ' stroke-dasharray="6 4"' : "") + "/>";
+          s += '<polygon points="' + x2 + "," + mid + " " + (x2 - 12) + "," + (mid - 6) + " " + (x2 - 12) + "," + (mid + 6) + '" fill="' + col + '"/>';
+          const cl = wrapTxt(a.conditions, 24, 3);
+          cl.forEach((l, k) => { s += '<text x="' + ((x1 + x2) / 2) + '" y="' + (mid - 10 - (cl.length - 1 - k) * 16) + '" text-anchor="middle" font-size="13" fill="#374151">' + X(l) + "</text>"; });
+          const below = (a.failed ? "✗ " : "") + (a.yield || "");
+          if (below.trim()) s += '<text x="' + ((x1 + x2) / 2) + '" y="' + (mid + 22) + '" text-anchor="middle" font-size="14" font-weight="700" fill="' + (a.failed ? "#B91C1C" : "#059669") + '">' + X(below) + "</text>";
+        }
+      });
+      y += p.hh;
+    });
+    return s + "</svg>";
+  });
+}
+const blobToB64 = b => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1]); fr.onerror = () => rej(new Error("Lettura non riuscita.")); fr.readAsDataURL(b); });
+async function openSynth(gid) {
+  const pr = (await api("projects", {})).projects;
+  const opts = [];
+  TREE.groups.filter(g => !g.archived).forEach(g => opts.push(h("option", { value: "g" + g.id }, "📁 Gruppo: " + groupPath(g.id))));
+  pr.forEach(p => opts.push(h("option", { value: "p" + p }, "🏷️ Progetto: " + p)));
+  if (!opts.length) { alert("Non ci sono ancora gruppi o progetti."); return; }
+  const sel = h("select", null, opts); if (gid != null) sel.value = "g" + gid;
+  const lang = h("select", null, h("option", { value: "it" }, "Italiano"), h("option", { value: "en" }, "English"));
+  lang.value = UI_LANG === "en" ? "en" : "it";
+  const out = h("div", { class: "synout" });
+  let cur = null, svgs = [];
+  const body = extra => { const v = sel.value, b = Object.assign({ lang: lang.value, engine: $("engine").value }, extra || {}); if (v[0] === "g") b.group_id = parseInt(v.slice(1), 10); else b.project = v.slice(1); return b; };
+  const pngsB64 = async () => { const r = []; for (const sv of svgs) r.push(await blobToB64(await svgToPng(sv))); return r; };
+  const show = async d => {
+    cur = d; out.innerHTML = "";
+    const p = d.plan;
+    out.append(h("div", { class: "muted" }, "⏳ Disegno lo schema…"));
+    const sm = []; (p.routes || []).forEach(r => r.steps.forEach(st => sm.push(st.from_smiles, st.to_smiles)));
+    const pics = await depictSmiles(sm);
+    svgs = schemeSVGs(p, pics);
+    out.innerHTML = "";
+    if (d.cached) out.append(h("div", { class: "muted", style: "font-size:12.5px" }, d.stale ? "⚠️ Alcuni esperimenti sono cambiati dopo l'ultima volta: premi «↻ Rifai con l'AI» per aggiornare." : "Schema già preparato in precedenza (nessuna nuova richiesta all'AI)."));
+    out.append(h("div", { class: "rxh" }, p.has_sequence ? "🧭 Schema di sintesi" : "🧭 Reazioni svolte (non collegate in sequenza)"));
+    const prev = h("div", { class: "synprev" }); svgs.forEach(sv => { const dv = h("div"); dv.innerHTML = sv; prev.append(dv); }); out.append(prev);
+    out.append(h("div", { class: "rxh" }, "📑 Capitoli della presentazione"));
+    const ocTxt = { ok: "riuscita", partial: "riuscita in parte", failed: "non riuscita", ongoing: "in corso" };
+    (p.chapters || []).forEach((c, i) => out.append(h("div", { class: "rxhit" },
+      h("b", { class: "notr" }, (i + 1) + ". " + c.title),
+      c.intro ? h("div", { class: "muted notr", style: "font-size:12.5px" }, c.intro) : null,
+      h("ul", { class: "synul" }, c.experiments.map(e => h("li", null, h("span", { class: "notr" }, e.title + (e.reaction ? " — " + e.reaction : "")),
+        e.outcome ? h("span", { class: "rxbadge" + (e.outcome === "ok" ? " ok" : e.outcome === "failed" ? " bad" : "") }, ocTxt[e.outcome]) : null))))));
+    out.append(h("div", { class: "btns" },
+      h("button", { class: "btn green", onclick: async ev => {
+        const b = ev.currentTarget; b.disabled = true; const o = b.textContent; b.textContent = "⏳ Creo la presentazione…";
+        try { const r = await api("synth_pptx", body({ plan: p, schemes: await pngsB64() })); status("✅ Presentazione «" + r.file + "» creata (" + r.slides + " diapositive) in " + r.folder, 12000); b.textContent = "✅ Presentazione creata"; }
+        catch (e) { b.textContent = o; fail(e); } finally { b.disabled = false; }
+      } }, "📊 Crea la presentazione PowerPoint"),
+      h("button", { class: "btn grey", onclick: async () => {
+        try { const pngs = await pngsB64(); if (!pngs.length) return; const r = await api("synth_scheme", body({ png: pngs[0] })); status("✅ Schema salvato: " + r.file, 8000); } catch (e) { fail(e); }
+      } }, "💾 Salva lo schema (PNG)"),
+      h("button", { class: "btn grey", onclick: () => run(true) }, "↻ Rifai con l'AI")));
+  };
+  const run = async regen => {
+    out.innerHTML = ""; out.append(h("div", { class: "muted" }, "⏳ L'AI legge gli esperimenti e prepara schema e capitoli… (può richiedere fino a un minuto)"));
+    try { if (dirty) await saveNow(); await show(await api("synth_plan", body({ regen: !!regen }))); }
+    catch (e) {
+      out.innerHTML = "";
+      if ((e.message || "").startsWith("NOKEY")) openKey("Per preparare schema e presentazione serve la chiave API di " + engineName() + ": incollala qui sotto.");
+      else out.append(h("div", { class: "rxwarn" }, "⚠️ " + e.message));
+    }
+  };
+  const bg = modal([
+    h("div", { class: "h2", style: "margin:0" }, "🧭 Schema di sintesi e presentazione"),
+    h("div", { class: "hint" }, "L'AI legge gli esperimenti del gruppo o del progetto e ricostruisce la sequenza delle reazioni (se c'è) in uno schema. Su richiesta crea una presentazione PowerPoint: le reazioni dello stesso tipo finiscono in un unico capitolo, con reagenti, condizioni, resa ed esito di ogni esperimento (anche quelli non riusciti). Usa solo i dati scritti nel Diario: controlla sempre il risultato."),
+    h("div", { class: "rxline" }, sel, lang),
+    h("div", { class: "btns" }, h("button", { class: "btn violet", onclick: () => run(false) }, "🧭 Crea lo schema"), h("button", { class: "btn grey", onclick: () => bg.remove() }, "Chiudi")),
+    out
+  ]);
+  bg.querySelector(".modal") && bg.querySelector(".modal").classList.add("wide");
 }
 
 // ---------- Cartella Google Drive ----------
@@ -8835,6 +9675,7 @@ function build() {
   };
   setInterval(() => { fetch("/api/ping").catch(() => {}); }, 60000);
   $("btnMerge").onclick = () => openMerge(null);
+  $("btnSynth").onclick = () => openSynth(null).catch(fail);
   $("btnMulti").onclick = () => openMulti().catch(fail);
   if (!/Mac|iPhone|iPad/.test(navigator.platform || "")) $("kbdK").textContent = "Ctrl K";
   $("kbdK").onclick = () => openPalette();
@@ -8873,7 +9714,7 @@ function build() {
   };
   setTimeout(() => { api("update_check", {}).then(d => { if (d.available) askUpdate(); }).catch(() => {}); }, 2500);
   const viaBtn = id => [$(id).textContent, () => $(id).click()];
-  $("btnMenuDocs").onclick = ev => openGroupMenu(ev, ["btnDocs", "btnMerge", "btnSync", "btnReorg"].map(viaBtn), null);
+  $("btnMenuDocs").onclick = ev => openGroupMenu(ev, ["btnDocs", "btnMerge", "btnSynth", "btnSync", "btnReorg"].map(viaBtn), null);
   $("btnMenuSet").onclick = ev => openGroupMenu(ev, ["btnSector", "btnKey", "btnMulti", "btnUiLang", "btnShortcut", "btnUpdate"].map(viaBtn), null);
   $("btnUiLang").textContent = UI_LANG === "en" ? "🌐 Italiano" : "🌐 English";
   $("btnLangTop").textContent = UI_LANG === "en" ? "🇮🇹 Italiano" : "🇬🇧 English";

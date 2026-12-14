@@ -143,5 +143,8 @@ except ImportError:
     print("(python-pptx non installato: salto il controllo)")
 # solo lo schema
 rs = dw.api_synth_scheme({"project": "NG012", "png": base64.b64encode(png(400, 200)).decode()}); assert rs["file"].endswith("schema di sintesi.png")
+rm = dw.api_synth_scheme({"project": "NG012", "pngs": [base64.b64encode(png(400, 200)).decode()] * 2, "nums": [1, 3], "total": 3})
+assert rm["files"] == ["NG012 - schema di sintesi 1.png", "NG012 - schema di sintesi 3.png"], rm
+assert all(os.path.isfile(os.path.join(dw.DOC_DIR, "_Riepiloghi", f)) for f in rm["files"])
 print("OUT", path)
 print("TEST PRESENTAZIONE OK")

@@ -42,7 +42,7 @@ for _st in (sys.stdout, sys.stderr):
 
 APP_DIR = os.path.expanduser("~/DiarioRicercatore")
 # Versione del programma: va aumentata a ogni rilascio (la copia con il numero piu' alto vince).
-APP_VERSION = "2026.12.14.4"
+APP_VERSION = "2026.12.14.5"
 # Copia "installata": e' sempre questa a girare, cosi' icona, aggiornamenti e avvii da cartelle diverse usano lo stesso file.
 INSTALL_PATH = os.path.join(APP_DIR, "app", "diario_web.py")
 ATT_DIR = os.path.join(APP_DIR, "allegati")
@@ -5913,13 +5913,23 @@ def api_synth_pptx(d):
 
 
 def api_synth_scheme(d):
-    """Salva lo schema di sintesi (PNG disegnato nella pagina) nella cartella dei riepiloghi."""
-    try:
-        raw = _b64.b64decode(s(d.get("png")))
-    except Exception:
-        raw = b""
-    if raw[:8] != b"\x89PNG\r\n\x1a\n" or len(raw) > 30000000:
+    """Salva gli schemi scelti (PNG disegnati nella pagina) nella cartella dei riepiloghi."""
+    pngs = d.get("pngs")
+    if pngs is None:
+        pngs = [d.get("png")]
+    raws = []
+    for x in (pngs or [])[:12]:
+        try:
+            raw = _b64.b64decode(s(x))
+        except Exception:
+            raw = b""
+        if raw[:8] != b"\x89PNG\r\n\x1a\n" or len(raw) > 30000000:
+            raise RuntimeError("Immagine dello schema non valida.")
+        raws.append(raw)
+    if not raws:
         raise RuntimeError("Immagine dello schema non valida.")
+    nums = [int(n) for n in (d.get("nums") or []) if str(n).isdigit()]
+    total = int(d.get("total") or len(raws))
     con = db()
     try:
         group, _rows = _select_exps(con, d)
@@ -5927,10 +5937,15 @@ def api_synth_scheme(d):
         con.close()
     out_dir = os.path.join(DOC_DIR, "_Riepiloghi")
     os.makedirs(out_dir, exist_ok=True)
-    name = safe_name(group)[:80] + (" - synthetic scheme.png" if d.get("lang") == "en" else " - schema di sintesi.png")
-    path = os.path.join(out_dir, name)
-    with open(path, "wb") as f:
-        f.write(raw)
+    base = safe_name(group)[:80] + (" - synthetic scheme" if d.get("lang") == "en" else " - schema di sintesi")
+    files, path = [], None
+    for k, raw in enumerate(raws):
+        n = nums[k] if k < len(nums) else k + 1
+        name = base + (" %d.png" % n if total > 1 else ".png")
+        path = os.path.join(out_dir, name)
+        with open(path, "wb") as f:
+            f.write(raw)
+        files.append(name)
     if sync_base():
         try:
             mirror_docs_to_drive(drive_root())
@@ -5940,7 +5955,7 @@ def api_synth_scheme(d):
         reveal_path(path)
     except Exception:
         pass
-    return {"file": name, "folder": os.path.relpath(out_dir, APP_DIR)}
+    return {"file": files[0], "files": files, "folder": os.path.relpath(out_dir, APP_DIR)}
 
 
 # ---------------- Editor di strutture (JSME) ----------------
@@ -6528,6 +6543,7 @@ select.aichip{background:#fff;border-color:var(--line);font-size:12.5px;color:va
 .rxbadge.bad{background:#FEE2E2;color:#991B1B}
 .syndiag summary{cursor:pointer;font-size:13px;font-weight:600}.syndiag{display:flex;flex-direction:column;gap:3px}
 .synprev .synnode{cursor:pointer}.synprev .synnode:hover{fill-opacity:.05}
+.synpick{display:flex;gap:6px;align-items:center;font-size:13px;font-weight:600;color:#5B4BC4}
 </style>
 </head>
 <body>
@@ -7277,6 +7293,12 @@ const EN_PAIRS = [
 ["Comandi rapidi: cerca un esperimento o un comando", "Quick commands: search an experiment or a command"],
 ["Salva (⌘S / Ctrl+S). Il Diario salva comunque da solo mentre scrivi.", "Save (⌘S / Ctrl+S). The Diary also saves by itself while you write."],
 ["📎 Allegati", "📎 Attachments"],
+["☑️ Spunta gli schemi da salvare e da mettere nella presentazione.", "☑️ Tick the schemes to save and to put in the presentation."],
+["Spunta almeno uno schema.", "Tick at least one scheme."],
+["Schemi salvati: ", "Schemes saved: "],
+["Schema salvato: ", "Scheme saved: "],
+["💾 Salva gli schemi scelti (PNG)", "💾 Save the chosen schemes (PNG)"],
+["Schema", "Scheme"],
 ["Clic per correggere la struttura", "Click to correct the structure"],
 ["✏️ Clic su una molecola dello schema per correggerne la struttura o il nome.", "✏️ Click a molecule in the scheme to correct its structure or name."],
 ["✅ Struttura corretta e schema salvato", "✅ Structure corrected and scheme saved"],
@@ -8928,16 +8950,18 @@ function schemeSVGs(plan, pics) {
 }
 function reactionSVG(structs, pics) {
   const X = t => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const R = structs.filter(f => f.role === "reactant" && pics[f.smiles]).slice(0, 2), P = structs.filter(f => f.role === "product" && pics[f.smiles]).slice(0, 2);
+  let R = structs.filter(f => f.role === "reactant" && pics[f.smiles]).slice(0, 2), P = structs.filter(f => f.role === "product" && pics[f.smiles]).slice(0, 2);
   const A = structs.filter(f => f.role === "reagent").map(f => f.name || "").filter(Boolean).slice(0, 2);
   if (!R.length || !P.length) {
+    // ruoli mancanti: l'ultima molecola e' il prodotto; con una sola molecola la disegno senza freccia (niente ricorsione)
     const any = structs.filter(f => pics[f.smiles]).slice(0, 3);
     if (!any.length) return "";
-    return reactionSVG(any.map((f, i) => Object.assign({}, f, { role: i === any.length - 1 && any.length > 1 ? "product" : "reactant" })), pics);
+    R = any.length > 1 ? any.slice(0, -1) : any;
+    P = any.length > 1 ? any.slice(-1) : [];
   }
   const W1 = 230, H1 = 190, AW = 120, items = [];
   R.forEach((f, i) => { if (i) items.push({ plus: true }); items.push(f); });
-  items.push({ arrow: true });
+  if (P.length) items.push({ arrow: true });
   P.forEach((f, i) => { if (i) items.push({ plus: true }); items.push(f); });
   let x = 10, s = "";
   items.forEach(it => {
@@ -8999,7 +9023,8 @@ async function openSynth(gid) {
   lang.value = UI_LANG === "en" ? "en" : "it";
   const out = h("div", { class: "synout" }), rdBox = h("div", { class: "muted", style: "font-size:12.5px" });
   const goBtn = h("button", { class: "btn violet", onclick: () => run(!!cur) }, "🧭 Crea lo schema");
-  let cur = null, svgs = [], pics = {}, rdkitOk = false;
+  let cur = null, svgs = [], pics = {}, rdkitOk = false, picks = [];
+  const chosen = () => svgs.filter((x, i) => picks[i] !== false);
   const body = extra => { const v = sel.value, b = Object.assign({ lang: lang.value, engine: $("engine").value }, extra || {}); if (v[0] === "g") b.group_id = parseInt(v.slice(1), 10); else b.project = v.slice(1); return b; };
   const pngsB64 = async list => { const r = []; for (const sv of list) r.push(await blobToB64(await svgToPng(sv))); return r; };
   const expImgs = async () => {
@@ -9031,7 +9056,19 @@ async function openSynth(gid) {
     out.innerHTML = "";
     if (d.cached) out.append(h("div", { class: "muted", style: "font-size:12.5px" }, d.stale ? "⚠️ Alcuni esperimenti sono cambiati dopo l'ultima volta: premi «↻ Rifai con l'AI» per aggiornare." : "Schema salvato: nessuna nuova richiesta all'AI. Per rifarlo premi «↻ Rifai con l'AI»."));
     out.append(h("div", { class: "rxh" }, p.has_sequence ? "🧭 Schema di sintesi" : "🧭 Reazioni svolte (non collegate in sequenza)"));
-    const prev = h("div", { class: "synprev" }); svgs.forEach(sv => { const dv = h("div"); dv.innerHTML = sv; prev.append(dv); }); out.append(prev);
+    const prev = h("div", { class: "synprev" });
+    picks = svgs.map(() => true);
+    svgs.forEach((sv, i) => {
+      const dv = h("div"); dv.innerHTML = sv;
+      if (svgs.length > 1) {
+        const cb = h("input", { type: "checkbox" }); cb.checked = true;
+        cb.addEventListener("change", () => { picks[i] = cb.checked; });
+        prev.append(h("label", { class: "synpick" }, cb, h("span", null, "Schema"), " " + (i + 1) + "/" + svgs.length));
+      }
+      prev.append(dv);
+    });
+    out.append(prev);
+    if (svgs.length > 1) out.append(h("div", { class: "muted", style: "font-size:12px" }, "☑️ Spunta gli schemi da salvare e da mettere nella presentazione."));
     out.append(h("div", { class: "muted", style: "font-size:12px" }, "✏️ Clic su una molecola dello schema per correggerne la struttura o il nome."));
     prev.querySelectorAll(".synnode").forEach(el => el.addEventListener("click", () => editNode(el.getAttribute("data-nm"))));
     const dg = d.diag || [];
@@ -9051,12 +9088,16 @@ async function openSynth(gid) {
     out.append(h("div", { class: "btns" },
       h("button", { class: "btn green", onclick: async ev => {
         const b = ev.currentTarget; b.disabled = true; const o = b.textContent; b.textContent = tx("⏳ Creo la presentazione…");
-        try { const r = await api("synth_pptx", body({ plan: p, schemes: await pngsB64(svgs), exp_imgs: await expImgs() })); status("✅ Presentazione «" + r.file + "» creata (" + r.slides + " diapositive) in " + r.folder, 12000); b.textContent = tx("✅ Presentazione creata"); }
+        try { const r = await api("synth_pptx", body({ plan: p, schemes: await pngsB64(chosen()), exp_imgs: await expImgs() })); status("✅ Presentazione «" + r.file + "» creata (" + r.slides + " diapositive) in " + r.folder, 12000); b.textContent = tx("✅ Presentazione creata"); }
         catch (e) { b.textContent = o; fail(e); } finally { b.disabled = false; }
       } }, "📊 Crea la presentazione PowerPoint"),
       h("button", { class: "btn grey", onclick: async () => {
-        try { const pngs = await pngsB64(svgs); if (!pngs.length) return; const r = await api("synth_scheme", body({ png: pngs[0] })); status("✅ Schema salvato: " + r.file, 8000); } catch (e) { fail(e); }
-      } }, "💾 Salva lo schema (PNG)")));
+        try {
+          const list = chosen(); if (!list.length) { alert("Spunta almeno uno schema."); return; }
+          const r = await api("synth_scheme", body({ pngs: await pngsB64(list), nums: svgs.map((x, i) => i + 1).filter(i => picks[i - 1] !== false), total: svgs.length }));
+          status("✅ " + (r.files.length > 1 ? "Schemi salvati: " : "Schema salvato: ") + r.files.join(", ") + " (" + r.folder + ")", 9000);
+        } catch (e) { fail(e); }
+      } }, svgs.length > 1 ? "💾 Salva gli schemi scelti (PNG)" : "💾 Salva lo schema (PNG)")));
   };
   const editNode = async name => {
     const p = cur && cur.plan; if (!p) return;

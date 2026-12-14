@@ -42,7 +42,7 @@ for _st in (sys.stdout, sys.stderr):
 
 APP_DIR = os.path.expanduser("~/DiarioRicercatore")
 # Versione del programma: va aumentata a ogni rilascio (la copia con il numero piu' alto vince).
-APP_VERSION = "2026.12.14.2"
+APP_VERSION = "2026.12.14.3"
 # Copia "installata": e' sempre questa a girare, cosi' icona, aggiornamenti e avvii da cartelle diverse usano lo stesso file.
 INSTALL_PATH = os.path.join(APP_DIR, "app", "diario_web.py")
 ATT_DIR = os.path.join(APP_DIR, "allegati")
@@ -1973,7 +1973,7 @@ def api_quit(d):
     return {"ok": True}
 
 
-READONLY_ROUTES = {"/api/rdkit_status", "/api/rdkit_install", "/api/synth_plan", "/api/synth_pptx", "/api/synth_scheme", "/api/chem_detect", "/api/chem_identify", "/api/chem_image", "/api/multi_info", "/api/sync_ver", "/api/lab_thread", "/api/lab_send", "/api/msg_thread", "/api/msg_status", "/api/lab_get", "/api/lab_add", "/api/lab_remove", "/api/lab_exp", "/api/lab_seen", "/api/lab_open", "/api/pick_folder", "/api/update_check", "/api/update_apply", "/api/ui_lang", "/api/shortcut", "/api/projects", "/api/ping", "/api/quit", "/api/get", "/api/list", "/api/tree", "/api/key_status", "/api/ds_list", "/api/ai", "/api/clip_paste_probe"}
+READONLY_ROUTES = {"/api/mol_svgs", "/api/rdkit_status", "/api/rdkit_install", "/api/synth_plan", "/api/synth_pptx", "/api/synth_scheme", "/api/chem_detect", "/api/chem_identify", "/api/chem_image", "/api/multi_info", "/api/sync_ver", "/api/lab_thread", "/api/lab_send", "/api/msg_thread", "/api/msg_status", "/api/lab_get", "/api/lab_add", "/api/lab_remove", "/api/lab_exp", "/api/lab_seen", "/api/lab_open", "/api/pick_folder", "/api/update_check", "/api/update_apply", "/api/ui_lang", "/api/shortcut", "/api/projects", "/api/ping", "/api/quit", "/api/get", "/api/list", "/api/tree", "/api/key_status", "/api/ds_list", "/api/ai", "/api/clip_paste_probe"}
 
 
 def docs_kick():
@@ -4524,6 +4524,17 @@ def rdkit_svg(smiles, w=300, h=220):
         return ""
 
 
+def api_mol_svgs(d):
+    out = {}
+    for x in (d.get("smiles") or [])[:120]:
+        x = s(x)
+        if x and x not in out:
+            svg = rdkit_svg(x)
+            if svg:
+                out[x] = svg
+    return {"svgs": out}
+
+
 def api_rdkit_status(d):
     Chem = rdkit_chem()
     if not Chem:
@@ -5191,7 +5202,7 @@ SYNTH_SYSTEM = (
     "that experiment, each with a 'ref' id, its role, SMILES, formula and, when PubChem knows it, the IUPAC name). "
     "Answer ONLY with one JSON object, no prose, no markdown fences, with this shape:\n"
     "{\"title\": str, \"subtitle\": str, \"has_sequence\": bool, "
-    "\"routes\": [{\"name\": str, \"steps\": [{\"from\": str, \"from_ref\": str, \"to\": str, \"to_ref\": str, "
+    "\"routes\": [{\"name\": str, \"steps\": [{\"from\": str, \"from_ref\": str, \"from_smiles_proposed\": str, \"to\": str, \"to_ref\": str, \"to_smiles_proposed\": str, "
     "\"conditions\": str, \"yield\": str, \"exp_ids\": [int], \"failed\": bool}]}], "
     "\"chapters\": [{\"title\": str, \"intro\": str, \"experiments\": [{\"id\": int, \"title\": str, \"reaction\": str, "
     "\"reagents\": [str], \"conditions\": str, \"yield\": str, \"outcome\": \"ok|partial|failed|ongoing\", \"points\": [str]}]}], "
@@ -5203,6 +5214,12 @@ SYNTH_SYSTEM = (
     "the same transformation are ONE step listing all their exp_ids (failed=true only if no attempt worked). "
     "from_ref/to_ref: the 'ref' of the starting material and of the product among that experiment's structures (empty string if "
     "there is no matching structure). "
+    "from_smiles_proposed/to_smiles_proposed: ONLY when that compound has no structure ref, but its structure follows "
+    "unambiguously from the structure of the other compound of the step (or of the neighbouring steps) and the reagents written in "
+    "the data (e.g. Boc/Cbz removal, N-debenzylation, SNAr, N-alkylation, amide coupling, ester hydrolysis, reduction of a nitro "
+    "group), give its SMILES (valid, neutral parent compound, no salts); a compound that is the product of one step and the starting "
+    "material of the next must get the same SMILES in both places. If the outcome is ambiguous (regiochemistry unclear, unknown "
+    "reagent structure, several possible products) leave it empty. "
     "Compound names (from, to, reaction): use the label the researcher uses in the text (e.g. FM03, NG012, 'compound 5'); if "
     "there is none, use the common name or the IUPAC name given in the structures; NEVER invent labels, names or structures. "
     "conditions: short, scheme-style, only reagents/solvents/temperature/time written in the data (e.g. 'NaBH(OAc)3, AcOH, DCE, rt, 16 h'). "
@@ -5233,6 +5250,49 @@ def _ask_json(engine, system, user):
         raise RuntimeError("La risposta dell'AI e' incompleta (forse troppi esperimenti). Riprova o scegli un sottogruppo.")
 
 
+def _valid_smiles(x):
+    x = s(x).strip()
+    if not x or len(x) > 600 or not re.match(r"^[A-Za-z0-9@+\-\[\]\(\)=#$%/\\.:*]+$", x):
+        return ""
+    Chem = rdkit_chem()
+    if Chem:
+        m = Chem.MolFromSmiles(x)
+        return Chem.MolToSmiles(m) if m is not None else ""
+    # senza RDKit: controllo di forma (parentesi, anelli chiusi)
+    depth = 0
+    for i, c in enumerate(x):
+        if c == "(":
+            depth += 1
+            if i == 0 or x[i + 1:i + 2] in (")", "("):
+                return ""
+        elif c == ")":
+            depth -= 1
+            if depth < 0:
+                return ""
+    if depth or x.count("[") != x.count("]"):
+        return ""
+    digits = re.sub(r"\[[^\]]*\]", "", x)
+    if any(digits.count(d) % 2 for d in "123456789"):
+        return ""
+    return x
+
+
+def _fill_iupac(plan):
+    """Nome IUPAC (PubChem) anche per le strutture proposte dall'AI."""
+    for rt in plan.get("routes") or []:
+        for st in rt.get("steps") or []:
+            for side in ("from", "to"):
+                if st.get(side + "_ai") and st.get(side + "_smiles") and not st.get(side + "_iupac"):
+                    try:
+                        info = pubchem_lookup(smiles=st[side + "_smiles"])
+                    except Exception:
+                        return
+                    if info.get("invalid"):
+                        st[side + "_smiles"], st[side + "_ai"] = "", False
+                    elif info.get("found"):
+                        st[side + "_iupac"] = _cut(info.get("iupac"), 160)
+
+
 def _clean_plan(plan, digests, english=False, structs=None):
     """Ripulisce la risposta dell'AI e aggiunge strutture e nomi IUPAC presi dai dati (mai dall'AI)."""
     ids = [d["id"] for d in digests]
@@ -5260,13 +5320,22 @@ def _clean_plan(plan, digests, english=False, structs=None):
             eids = [int(i) for i in (st.get("exp_ids") or []) if str(i).lstrip("-").isdigit() and int(i) in ids]
             fr = by_ref.get(s(st.get("from_ref"))) or (None if st.get("from_smiles") else pick(eids, "reactant"))
             to = by_ref.get(s(st.get("to_ref"))) or (None if st.get("to_smiles") else pick(eids, "product"))
+            prop = {}
+            for side, f in (("from", fr), ("to", to)):
+                if not f and not s(st.get(side + "_smiles")).strip():
+                    ps = _valid_smiles(st.get(side + "_smiles_proposed"))
+                    if ps:
+                        prop[side] = ps
             step = {"from": _cut(st.get("from"), 60), "to": _cut(st.get("to"), 60),
                     "from_smiles": fr["smiles"] if fr else s(st.get("from_smiles"))[:600],
                     "to_smiles": to["smiles"] if to else s(st.get("to_smiles"))[:600],
                     "from_iupac": _cut(fr.get("iupac") if fr else st.get("from_iupac"), 160),
                     "to_iupac": _cut(to.get("iupac") if to else st.get("to_iupac"), 160),
+                    "from_ai": bool(st.get("from_ai")), "to_ai": bool(st.get("to_ai")),
                     "conditions": _cut(st.get("conditions"), 120), "yield": _cut(st.get("yield"), 30),
                     "exp_ids": eids, "failed": bool(st.get("failed"))}
+            for side, ps in prop.items():
+                step[side + "_smiles"], step[side + "_ai"] = ps, True
             for side, f in (("from", fr), ("to", to)):
                 if not step[side] and f:
                     step[side] = _cut(f.get("label") or f.get("name") or f.get("iupac") or f.get("formula"), 60)
@@ -5277,6 +5346,22 @@ def _clean_plan(plan, digests, english=False, structs=None):
                 b["from"] = a["to"]
         if steps:
             out["routes"].append({"name": _cut(rt.get("name"), 80), "steps": steps})
+    # stesso composto (stessa etichetta) in piu' punti dello schema: la struttura nota da una parte vale ovunque
+    known = {}
+    for rt in out["routes"]:
+        for st in rt["steps"]:
+            for side in ("from", "to"):
+                nm = st[side].strip().lower()
+                if nm and st[side + "_smiles"]:
+                    k = known.get(nm)
+                    if not k or (k[2] and not st[side + "_ai"]):      # meglio una struttura letta dai file che una dedotta
+                        known[nm] = (st[side + "_smiles"], st[side + "_iupac"], st[side + "_ai"])
+    for rt in out["routes"]:
+        for st in rt["steps"]:
+            for side in ("from", "to"):
+                k = known.get(st[side].strip().lower())
+                if k and not st[side + "_smiles"]:
+                    st[side + "_smiles"], st[side + "_iupac"], st[side + "_ai"] = k
     seen = set()
     for ch in (plan.get("chapters") or [])[:30]:
         if not isinstance(ch, dict):
@@ -5365,6 +5450,7 @@ def api_synth_plan(d):
                  "Scrivi tutti i testi in italiano (nomi di reazioni e reagenti nella forma usata dai chimici).")
     user = json.dumps({"group_or_project": title, "experiments": digs}, ensure_ascii=False)
     plan = _clean_plan(_ask_json(engine, SYNTH_SYSTEM + " " + lang_rule, user), digs, english, structs)
+    _fill_iupac(plan)
     if not plan["title"]:
         plan["title"] = title
     plan.update({"_v": 2, "_exps": exps, "_diag": diags})
@@ -5919,7 +6005,7 @@ ROUTES = {
     "/api/delete": api_delete, "/api/att_open": api_att_open, "/api/att_reveal": api_att_reveal,
     "/api/att_delete": api_att_delete, "/api/clip_paste": api_clip_paste, "/api/docs_reorganize": api_docs_reorganize, "/api/docs_open": api_docs_open, "/api/translate": api_translate, "/api/tr_save": api_tr_save, "/api/merge": api_merge, "/api/lab_get": api_lab_get, "/api/multi_info": api_multi_info, "/api/device_name": api_device_name, "/api/link_diary": api_link_diary, "/api/sync_ver": api_sync_ver, "/api/lab_thread": api_lab_thread, "/api/lab_send": api_lab_send, "/api/msg_thread": api_msg_thread, "/api/msg_send": api_msg_send, "/api/msg_status": api_msg_status, "/api/lab_name": api_lab_name, "/api/lab_add": api_lab_add, "/api/lab_remove": api_lab_remove, "/api/lab_exp": api_lab_exp, "/api/lab_seen": api_lab_seen, "/api/lab_open": api_lab_open, "/api/pick_folder": api_pick_folder, "/api/ui_lang": api_ui_lang, "/api/update_check": api_update_check, "/api/update_apply": api_update_apply, "/api/shortcut": api_shortcut, "/api/projects": api_projects, "/api/ping": api_ping, "/api/quit": api_quit, "/api/sector_set": api_sector_set,
     "/api/chem_detect": api_chem_detect, "/api/chem_identify": api_chem_identify, "/api/chem_image": api_chem_image, "/api/chem_search": api_chem_search,
-    "/api/synth_plan": api_synth_plan, "/api/rdkit_status": api_rdkit_status, "/api/rdkit_install": api_rdkit_install, "/api/synth_pptx": api_synth_pptx, "/api/synth_scheme": api_synth_scheme,
+    "/api/synth_plan": api_synth_plan, "/api/rdkit_status": api_rdkit_status, "/api/mol_svgs": api_mol_svgs, "/api/rdkit_install": api_rdkit_install, "/api/synth_pptx": api_synth_pptx, "/api/synth_scheme": api_synth_scheme,
     "/api/ds_list": api_ds_list, "/api/ds_save": api_ds_save, "/api/ds_delete": api_ds_delete, "/api/ai": api_ai, "/api/key_status": api_key_status,
     "/api/set_keys": api_set_keys, "/api/export": api_export,
     "/api/chemdraw_open": api_chemdraw_open, "/api/chemdraw_set": api_chemdraw_set,
@@ -7135,6 +7221,7 @@ const EN_PAIRS = [
 ["Comandi rapidi: cerca un esperimento o un comando", "Quick commands: search an experiment or a command"],
 ["Salva (⌘S / Ctrl+S). Il Diario salva comunque da solo mentre scrivi.", "Save (⌘S / Ctrl+S). The Diary also saves by itself while you write."],
 ["📎 Allegati", "📎 Attachments"],
+["(struttura dedotta dall'AI: controlla)", "(structure deduced by the AI: check it)"],
 ["Schema salvato: nessuna nuova richiesta all'AI. Per rifarlo premi «↻ Rifai con l'AI».", "Saved scheme: no new request to the AI. To redo it press «↻ Redo with AI»."],
 ["🔍 Strutture trovate negli esperimenti", "🔍 Structures found in the experiments"],
 ["nessun file ChemDraw o immagine di struttura", "no ChemDraw file or structure image"],
@@ -8711,8 +8798,8 @@ function schemeSVGs(plan, pics) {
     const chains = []; let ch = null;
     (rt.steps || []).forEach(st => {
       const last = ch && ch.nodes[ch.nodes.length - 1];
-      if (!last || (last.name !== st.from && !(last.smiles && last.smiles === st.from_smiles))) { ch = { nodes: [{ name: st.from, smiles: st.from_smiles, iupac: st.from_iupac }], arrows: [] }; chains.push(ch); }
-      ch.arrows.push(st); ch.nodes.push({ name: st.to, smiles: st.to_smiles, iupac: st.to_iupac });
+      if (!last || (last.name !== st.from && !(last.smiles && last.smiles === st.from_smiles))) { ch = { nodes: [{ name: st.from, smiles: st.from_smiles, iupac: st.from_iupac, ai: st.from_ai }], arrows: [] }; chains.push(ch); }
+      ch.arrows.push(st); ch.nodes.push({ name: st.to, smiles: st.to_smiles, iupac: st.to_iupac, ai: st.to_ai });
     });
     const rows = [];
     chains.forEach(c => {
@@ -8724,7 +8811,7 @@ function schemeSVGs(plan, pics) {
     blocks.push({ name: rt.name, rows });
   });
   const many = blocks.length > 1;
-  const iu = n => (n.iupac && String(n.iupac).toLowerCase() !== String(n.name || "").toLowerCase()) ? wrapTxt(n.iupac, 34, 3) : [];
+  const iu = n => ((n.iupac && String(n.iupac).toLowerCase() !== String(n.name || "").toLowerCase()) ? wrapTxt(n.iupac, 34, 3) : []).concat(n.ai && pics[n.smiles] ? [tx("(struttura dedotta dall'AI: controlla)")] : []);
   const rowH = r => (r.nodes.some(n => pics[n.smiles]) ? PIC_H + 44 : 62) + 54 + Math.max.apply(null, r.nodes.map(n => iu(n).length * 13));
   const pages = []; let page = [], hsum = 0;
   blocks.forEach(b => b.rows.forEach((r, i) => {
@@ -8761,7 +8848,7 @@ function schemeSVGs(plan, pics) {
           const a = r.arrows[i], x1 = x + NW + 10, x2 = x + NW + AW - 10, col = a.failed ? "#B91C1C" : "#374151";
           s += '<line x1="' + x1 + '" y1="' + mid + '" x2="' + (x2 - 8) + '" y2="' + mid + '" stroke="' + col + '" stroke-width="2"' + (a.failed ? ' stroke-dasharray="6 4"' : "") + "/>";
           s += '<polygon points="' + x2 + "," + mid + " " + (x2 - 12) + "," + (mid - 6) + " " + (x2 - 12) + "," + (mid + 6) + '" fill="' + col + '"/>';
-          const cl = wrapTxt(a.conditions, 24, 3);
+          const cl = wrapTxt(a.conditions, 26, 4);
           cl.forEach((l, k) => { s += '<text x="' + ((x1 + x2) / 2) + '" y="' + (mid - 10 - (cl.length - 1 - k) * 16) + '" text-anchor="middle" font-size="13" fill="#374151">' + X(l) + "</text>"; });
           const below = (a.failed ? "✗ " : "") + (a.yield || "");
           if (below.trim()) s += '<text x="' + ((x1 + x2) / 2) + '" y="' + (mid + 22) + '" text-anchor="middle" font-size="14" font-weight="700" fill="' + (a.failed ? "#B91C1C" : "#059669") + '">' + X(below) + "</text>";
@@ -8813,13 +8900,19 @@ async function openSynth(gid) {
   lang.value = UI_LANG === "en" ? "en" : "it";
   const out = h("div", { class: "synout" }), rdBox = h("div", { class: "muted", style: "font-size:12.5px" });
   const goBtn = h("button", { class: "btn violet", onclick: () => run(!!cur) }, "🧭 Crea lo schema");
-  let cur = null, svgs = [], pics = {};
+  let cur = null, svgs = [], pics = {}, rdkitOk = false;
   const body = extra => { const v = sel.value, b = Object.assign({ lang: lang.value, engine: $("engine").value }, extra || {}); if (v[0] === "g") b.group_id = parseInt(v.slice(1), 10); else b.project = v.slice(1); return b; };
   const pngsB64 = async list => { const r = []; for (const sv of list) r.push(await blobToB64(await svgToPng(sv))); return r; };
   const expImgs = async () => {
     const r = {};
     for (const e of (cur && cur.exps) || []) {
-      const sv = reactionSVG(e.structs || [], pics);
+      const st = [].concat(e.structs || []);
+      ((cur.plan && cur.plan.routes) || []).forEach(rt => rt.steps.forEach(x => {
+        if ((x.exp_ids || []).indexOf(e.id) < 0) return;
+        if (x.from_smiles && !st.some(f => f.role === "reactant")) st.push({ smiles: x.from_smiles, role: "reactant", name: x.from });
+        if (x.to_smiles && !st.some(f => f.role === "product")) st.push({ smiles: x.to_smiles, role: "product", name: x.to });
+      }));
+      const sv = reactionSVG(st, pics);
       if (sv) { try { r[e.id] = (await pngsB64([sv]))[0]; } catch (x) {} }
     }
     return r;
@@ -8833,6 +8926,7 @@ async function openSynth(gid) {
     pics = Object.assign({}, d.svgs || {});
     const sm = []; (p.routes || []).forEach(r => r.steps.forEach(st => sm.push(st.from_smiles, st.to_smiles)));
     (d.exps || []).forEach(e => (e.structs || []).forEach(f => sm.push(f.smiles)));
+    if (rdkitOk && sm.some(x => x && !pics[x])) { try { Object.assign(pics, (await api("mol_svgs", { smiles: sm.filter(x => x && !pics[x]) })).svgs || {}); } catch (e) {} }
     Object.assign(pics, await depictSmiles(sm.filter(x => x && !pics[x])));
     svgs = schemeSVGs(p, pics);
     out.innerHTML = "";
@@ -8879,7 +8973,7 @@ async function openSynth(gid) {
     rdBox.innerHTML = "";
     try {
       const st = await api("rdkit_status", {});
-      if (st.ok) { rdBox.append("🧪 ", h("span", null, "Lettura ChemDraw con RDKit attiva"), " (" + st.version + (st.cdx ? ", .cdx/.cdxml" : "") + ")"); return; }
+      if (st.ok) { rdkitOk = true; rdBox.append("🧪 ", h("span", null, "Lettura ChemDraw con RDKit attiva"), " (" + st.version + (st.cdx ? ", .cdx/.cdxml" : "") + ")"); return; }
       const b = h("button", { class: "btn grey small" }, "🧪 Installa RDKit");
       b.onclick = async () => { b.disabled = true; b.textContent = tx("⏳ Installo RDKit… (qualche minuto)"); try { await api("rdkit_install", {}); await rdStatus(); } catch (e) { b.disabled = false; b.textContent = tx("🧪 Installa RDKit"); alert(e.message); } };
       rdBox.append(h("span", null, "Per leggere meglio i file ChemDraw (.cdx, .cdxml) e disegnare le molecole anche senza internet puoi installare RDKit, la libreria chimica gratuita (circa 30 MB, una volta sola)."), " ", b);

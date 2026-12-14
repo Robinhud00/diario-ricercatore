@@ -57,9 +57,9 @@ dw.ask_vision = fake_vision
 plan_ai = {"title": "Verso NG012", "subtitle": "Schema a tre passaggi", "has_sequence": True,
            "routes": [{"name": "Via A", "steps": [
                {"from": "FM03", "from_smiles": "CCO", "to": "FM07", "to_smiles": "", "conditions": "NaBH(OAc)3, DCE, rt", "yield": "62%", "exp_ids": [ids[0], ids[1]], "failed": False},
-               {"from": "FM07", "to": "FM08", "conditions": "TFA, DCM", "yield": "", "exp_ids": [ids[2]], "failed": False},
+               {"from": "FM07", "to": "FM08", "to_smiles_proposed": "C1CCNCC1", "conditions": "TFA, DCM", "yield": "", "exp_ids": [ids[2]], "failed": False},
                {"from": "", "from_ref": "S%d_1" % ids[4], "to": "", "to_ref": "", "conditions": "LiAlH4, THF", "yield": "", "exp_ids": [ids[4]], "failed": False},
-               {"from": "FM08", "to": "NG012", "conditions": "HATU, DIPEA, DMF", "yield": "", "exp_ids": [ids[3], 99999], "failed": False}]}],
+               {"from": "FM08", "to": "NG012", "to_smiles_proposed": "C(((", "conditions": "HATU, DIPEA, DMF", "yield": "", "exp_ids": [ids[3], 99999], "failed": False}]}],
            "chapters": [{"title": "Amminazione riduttiva", "intro": "Forma un legame C–N tra ammina e aldeide.", "experiments": [
                {"id": ids[0], "title": "Amminazione riduttiva FM03", "reaction": "FM03 → FM07", "reagents": ["NaBH(OAc)3 (1.5 equiv)"], "conditions": "DCE, rt, 16 h", "yield": "62%", "outcome": "ok", "points": ["Reazione pulita in TLC."]},
                {"id": ids[1], "title": "Ripetizione", "reaction": "FM03 → FM07", "reagents": [], "conditions": "", "yield": "", "outcome": "failed", "points": ["Solo materiale di partenza."]}]},
@@ -80,6 +80,9 @@ assert vis_calls == ["claude"], vis_calls
 st4 = [x for x in p["routes"][0]["steps"] if x["exp_ids"] == [ids[4]]][0]
 assert st4["from_smiles"] == "COC(=O)c1ccccc1" and st4["to_smiles"] == "OCc1ccccc1" and st4["to"] == "alcol 7", st4
 assert [x for x in p["routes"][0]["steps"] if x["to"] == "NG012"][0]["exp_ids"] == [ids[3]], "id inesistente tolto"
+s2 = [x for x in p["routes"][0]["steps"] if x["to"] == "FM08"][0]; s3 = [x for x in p["routes"][0]["steps"] if x["to"] == "NG012"][0]
+assert s2["to_ai"] and s2["to_smiles"] and s3["from_smiles"] == s2["to_smiles"] and s3["from_ai"], (s2, s3)   # FM08 dedotto e ripreso nel passaggio dopo
+assert not s3["to_smiles"] and not s3["to_ai"], s3   # SMILES non valido scartato
 assert any(x["n"] == 2 and "AI" in " ".join(x["lines"]) for x in r["diag"]), r["diag"]
 chap_ids = [e["id"] for ch in p["chapters"] for e in ch["experiments"]]
 assert sorted(chap_ids) == sorted(ids) and p["chapters"][-1]["title"] == "Altri esperimenti", p["chapters"]

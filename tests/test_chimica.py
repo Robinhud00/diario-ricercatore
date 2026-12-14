@@ -88,7 +88,7 @@ byf = {m["formula"]: m for m in mols}
 assert set(byf) == {"C7H6O2", "CH4O", "C8H8O2"}, byf.keys()
 assert byf["C7H6O2"]["role"] == "reactant" and byf["CH4O"]["role"] == "reactant" and byf["C8H8O2"]["role"] == "product"
 for m in mols:
-    assert formula_of(m["smiles"]) == m["formula"], (m, formula_of(m["smiles"]))
+    assert formula_of(m["smiles"]) == m["formula"].rstrip("+-"), (m, formula_of(m["smiles"]))
     assert not m["problem"]
 
 # con lo schema di reazione di ChemDraw (step) il metanolo sopra la freccia e' un reagente
@@ -153,7 +153,7 @@ $$$$
 """
 mm = dw.structures_from_file("molecola.sdf", mol.encode())
 print(mm)
-assert [m["formula"] for m in mm] == ["C6H10O", "H4N"] and mm[1]["smiles"] == "[NH4+]", mm
+assert [m["formula"] for m in mm] == ["C6H10O", "H4N+"] and mm[1]["smiles"] == "[NH4+]", mm
 assert formula_of(mm[0]["smiles"]) == "C6H10O"
 
 # 4) ricerca: PubChem e PubMed simulati

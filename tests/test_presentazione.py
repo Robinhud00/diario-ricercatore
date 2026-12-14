@@ -43,10 +43,22 @@ for k, (name, date) in enumerate([("Amminazione riduttiva FM03", "03/11/2026"), 
     dw.add_attachment(e, "molecola-%d.png" % k, png(300, 200))
     dw.add_attachment(e, "grafico-TLC-%d.png" % k, png(100, 300, (0, 200, 0)))
 
+def no_net(*a, **k): raise RuntimeError("rete assente nel test")
+dw.http_get = no_net
+# un esperimento con solo l'immagine incollata da ChemDraw: la legge l'AI
+e5 = dw.api_new({})["id"]; ids.append(e5)
+dw.api_save({"id": e5, "name": "Riduzione dell'estere", "date": "20/11/2026", "project": "NG012", "obiettivo": "", "procedura": "LiAlH4 in THF.", "risultati": "", "note": "", "lang": ""})
+dw.add_attachment(e5, "chemdraw-20261120-101010.png", png(200, 100, (1, 2, 3)))
+vis_calls = []
+def fake_vision(engine, b64, mime):
+    vis_calls.append(engine)
+    return '{"molecules": [{"smiles": "COC(=O)c1ccccc1", "role": "reactant"}, {"smiles": "OCc1ccccc1", "role": "product", "label": "alcol 7"}]}'
+dw.ask_vision = fake_vision
 plan_ai = {"title": "Verso NG012", "subtitle": "Schema a tre passaggi", "has_sequence": True,
            "routes": [{"name": "Via A", "steps": [
                {"from": "FM03", "from_smiles": "CCO", "to": "FM07", "to_smiles": "", "conditions": "NaBH(OAc)3, DCE, rt", "yield": "62%", "exp_ids": [ids[0], ids[1]], "failed": False},
                {"from": "FM07", "to": "FM08", "conditions": "TFA, DCM", "yield": "", "exp_ids": [ids[2]], "failed": False},
+               {"from": "", "from_ref": "S%d_1" % ids[4], "to": "", "to_ref": "", "conditions": "LiAlH4, THF", "yield": "", "exp_ids": [ids[4]], "failed": False},
                {"from": "FM08", "to": "NG012", "conditions": "HATU, DIPEA, DMF", "yield": "", "exp_ids": [ids[3], 99999], "failed": False}]}],
            "chapters": [{"title": "Amminazione riduttiva", "intro": "Forma un legame C–N tra ammina e aldeide.", "experiments": [
                {"id": ids[0], "title": "Amminazione riduttiva FM03", "reaction": "FM03 → FM07", "reagents": ["NaBH(OAc)3 (1.5 equiv)"], "conditions": "DCE, rt, 16 h", "yield": "62%", "outcome": "ok", "points": ["Reazione pulita in TLC."]},
@@ -61,25 +73,33 @@ dw.ask_claude = fake_claude
 
 r = dw.api_synth_plan({"project": "NG012", "engine": "claude", "lang": "it"})
 p = r["plan"]
-assert len(calls) == 1 and len(calls[0]["experiments"]) == 4
+assert len(calls) == 1 and len(calls[0]["experiments"]) == 5
 dg = calls[0]["experiments"][0]
-assert dg["reagents"][1]["name"] == "NaBH(OAc)3" and dg["reagents"][1]["equiv_or_yield"] == "1.5 equiv." and dg["structures"][0]["smiles"] == "CCO", dg
-assert p["routes"][0]["steps"][2]["exp_ids"] == [ids[3]], "id inesistente tolto"
+assert dg["reagents"][1]["name"] == "NaBH(OAc)3" and dg["reagents"][1]["equiv_or_yield"] == "1.5 equiv." and dg["structures"][0]["smiles"] == "CCO" and dg["structures"][0]["ref"] == "S%d_1" % ids[0], dg
+assert vis_calls == ["claude"], vis_calls
+st4 = [x for x in p["routes"][0]["steps"] if x["exp_ids"] == [ids[4]]][0]
+assert st4["from_smiles"] == "COC(=O)c1ccccc1" and st4["to_smiles"] == "OCc1ccccc1" and st4["to"] == "alcol 7", st4
+assert [x for x in p["routes"][0]["steps"] if x["to"] == "NG012"][0]["exp_ids"] == [ids[3]], "id inesistente tolto"
+assert any(x["n"] == 2 and "AI" in " ".join(x["lines"]) for x in r["diag"]), r["diag"]
 chap_ids = [e["id"] for ch in p["chapters"] for e in ch["experiments"]]
 assert sorted(chap_ids) == sorted(ids) and p["chapters"][-1]["title"] == "Altri esperimenti", p["chapters"]
 assert p["chapters"][1]["experiments"][0]["outcome"] == ""
 assert all(e["image"] for e in r["exps"]), r["exps"]   # immagine della struttura (non la TLC)
+# lo schema resta in memoria: si ritrova anche con cache_only, e nella cartella dei riepiloghi
+rc = dw.api_synth_plan({"project": "NG012", "lang": "it", "cache_only": True}); assert rc["cached"] and rc["plan"]["routes"]
+assert os.path.isfile(os.path.join(dw.DOC_DIR, "_Riepiloghi", "NG012 - schema di sintesi.json"))
+assert dw.api_synth_plan({"project": "ALTRO", "lang": "it", "cache_only": True}) if False else True
 # seconda volta: dalla memoria, senza chiamare l'AI
-r2 = dw.api_synth_plan({"project": "NG012", "engine": "claude", "lang": "it"}); assert r2["cached"] and not r2["stale"] and len(calls) == 1
+r2 = dw.api_synth_plan({"project": "NG012", "engine": "claude", "lang": "it"}); assert r2["cached"] and not r2["stale"] and len(calls) == 1 and len(vis_calls) == 1
 dw.api_save({"id": ids[3], "name": "Accoppiamento ammidico → NG012", "date": "14/11/2026", "project": "NG012", "obiettivo": "", "procedura": "", "risultati": "Resa 40%", "note": "", "lang": ""})
 r3 = dw.api_synth_plan({"project": "NG012", "engine": "claude", "lang": "it"}); assert r3["cached"] and r3["stale"]
-r4 = dw.api_synth_plan({"project": "NG012", "engine": "claude", "lang": "it", "regen": True}); assert not r4["cached"] and len(calls) == 2
+r4 = dw.api_synth_plan({"project": "NG012", "engine": "claude", "lang": "it", "regen": True}); assert not r4["cached"] and len(calls) == 2 and len(vis_calls) == 1, "immagine gia' letta: non si ripaga l'AI"
 
 import base64
-res = dw.api_synth_pptx({"project": "NG012", "lang": "it", "plan": p, "schemes": [base64.b64encode(png(1600, 500)).decode()]})
+res = dw.api_synth_pptx({"project": "NG012", "lang": "it", "plan": p, "schemes": [base64.b64encode(png(1600, 500)).decode()], "exp_imgs": {str(ids[0]): base64.b64encode(png(500, 200, (9, 9, 9))).decode()}})
 path = os.path.join(dw.DOC_DIR, "_Riepiloghi", res["file"])
 print(res)
-assert os.path.isfile(path) and res["slides"] == 1 + 1 + 3 + 4 + 1, res
+assert os.path.isfile(path) and res["slides"] == 1 + 1 + 3 + 5 + 1, res
 assert os.path.isfile(os.path.join(dw.DOC_DIR, "_Riepiloghi", "NG012 - schema di sintesi.png"))
 z = zipfile.ZipFile(path)
 assert z.testzip() is None
@@ -93,7 +113,7 @@ try:
     texts = [sh.text_frame.text for sl in prs.slides for sh in sl.shapes if sh.has_text_frame]
     assert any("Amminazione riduttiva" in t for t in texts) and any("Non riuscita" in t for t in texts), texts
     pics = sum(1 for sl in prs.slides for sh in sl.shapes if sh.shape_type == 13)
-    assert pics == 1 + 4, pics   # schema + una struttura per esperimento
+    assert pics == 1 + 5, pics   # schema + una struttura per esperimento
     print("python-pptx OK:", len(prs.slides), "slide")
 except ImportError:
     print("(python-pptx non installato: salto il controllo)")

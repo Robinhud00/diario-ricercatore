@@ -124,7 +124,11 @@ Dal menu **📂 Documenti ▾** (o dal menu di un gruppo) → **🧭 Schema e pr
 - l'**AI** (Claude o Gemini) legge gli esperimenti (procedura, risultati, tabella reagenti, strutture ChemDraw/MOL) e, se le reazioni sono collegate (il prodotto di una è il reagente della successiva), ricostruisce lo **schema di sintesi**: strutture disegnate quando ci sono (con l'editor JSME), condizioni sopra la freccia, resa sotto, passaggi non riusciti tratteggiati in rosso;
 - con **📊 Crea la presentazione PowerPoint** nasce un `.pptx` in `Documenti/_Riepiloghi`: titolo, schema, un **capitolo per ogni tipo di reazione** (le reazioni dello stesso tipo finiscono insieme), una diapositiva per esperimento con reagenti, condizioni, resa, esito e la struttura, e le conclusioni. Anche gli esperimenti non riusciti sono inclusi, come feedback negativo.
 
-L'AI usa solo i dati scritti nel Diario: va sempre controllato. Lo schema resta in memoria e non si richiede di nuovo all'AI finché non premi «↻ Rifai con l'AI».
+Le strutture vengono prese dai file ChemDraw (.cdx, .cdxml, anche incollati) e .mol di ogni esperimento; se un esperimento ha solo l'immagine della struttura, la legge l'AI (una volta sola). Ogni molecola riceve il nome IUPAC da PubChem e compare nello schema sotto l'etichetta usata nel quaderno (FM03…). Il pannello «🔍 Strutture trovate negli esperimenti» dice cosa è stato letto e da quale file.
+
+**RDKit (facoltativo):** con il pulsante «🧪 Installa RDKit» nella finestra dello schema il Diario installa la libreria chimica gratuita RDKit (circa 30 MB): legge i file ChemDraw con il lettore ufficiale e disegna le molecole anche senza internet.
+
+L'AI usa solo i dati scritti nel Diario: va sempre controllato. Lo schema resta in memoria (anche in `Documenti/_Riepiloghi`, quindi su Drive): riaprendo la finestra ricompare subito e l'AI viene richiamata solo con «↻ Rifai con l'AI».
 
 ## ☁️ Google Drive (sincronizzazione e backup)
 Serve l'app **Google Drive per desktop**: crea una cartella sincronizzata (Mac: di solito `~/Library/CloudStorage/GoogleDrive-…/Il mio Drive`; Windows: un'unità tipo `G:\Il mio Drive`). In «🔑 Chiavi API e impostazioni» → **Cartella di Google Drive** premi «🔎 Cerca Google Drive» (o scrivi il percorso) e salva.

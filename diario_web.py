@@ -42,7 +42,7 @@ for _st in (sys.stdout, sys.stderr):
 
 APP_DIR = os.path.expanduser("~/DiarioRicercatore")
 # Versione del programma: va aumentata a ogni rilascio (la copia con il numero piu' alto vince).
-APP_VERSION = "2026.12.14.3"
+APP_VERSION = "2026.12.14.4"
 # Copia "installata": e' sempre questa a girare, cosi' icona, aggiornamenti e avvii da cartelle diverse usano lo stesso file.
 INSTALL_PATH = os.path.join(APP_DIR, "app", "diario_web.py")
 ATT_DIR = os.path.join(APP_DIR, "allegati")
@@ -1973,7 +1973,7 @@ def api_quit(d):
     return {"ok": True}
 
 
-READONLY_ROUTES = {"/api/mol_svgs", "/api/rdkit_status", "/api/rdkit_install", "/api/synth_plan", "/api/synth_pptx", "/api/synth_scheme", "/api/chem_detect", "/api/chem_identify", "/api/chem_image", "/api/multi_info", "/api/sync_ver", "/api/lab_thread", "/api/lab_send", "/api/msg_thread", "/api/msg_status", "/api/lab_get", "/api/lab_add", "/api/lab_remove", "/api/lab_exp", "/api/lab_seen", "/api/lab_open", "/api/pick_folder", "/api/update_check", "/api/update_apply", "/api/ui_lang", "/api/shortcut", "/api/projects", "/api/ping", "/api/quit", "/api/get", "/api/list", "/api/tree", "/api/key_status", "/api/ds_list", "/api/ai", "/api/clip_paste_probe"}
+READONLY_ROUTES = {"/api/synth_save", "/api/mol_svgs", "/api/rdkit_status", "/api/rdkit_install", "/api/synth_plan", "/api/synth_pptx", "/api/synth_scheme", "/api/chem_detect", "/api/chem_identify", "/api/chem_image", "/api/multi_info", "/api/sync_ver", "/api/lab_thread", "/api/lab_send", "/api/msg_thread", "/api/msg_status", "/api/lab_get", "/api/lab_add", "/api/lab_remove", "/api/lab_exp", "/api/lab_seen", "/api/lab_open", "/api/pick_folder", "/api/update_check", "/api/update_apply", "/api/ui_lang", "/api/shortcut", "/api/projects", "/api/ping", "/api/quit", "/api/get", "/api/list", "/api/tree", "/api/key_status", "/api/ds_list", "/api/ai", "/api/clip_paste_probe"}
 
 
 def docs_kick():
@@ -5470,6 +5470,61 @@ def api_synth_plan(d):
             "svgs": _plan_svgs(plan)}
 
 
+def api_synth_save(d):
+    """Salva lo schema corretto a mano (strutture o nomi): l'AI non viene richiamata."""
+    english = d.get("lang") == "en"
+    plan = d.get("plan")
+    if not isinstance(plan, dict):
+        raise RuntimeError("Schema non valido.")
+    key = _synth_key(d, english)
+    con = db()
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS synth_plans(k TEXT PRIMARY KEY, sig TEXT, plan TEXT, t REAL)")
+        title, rows = _select_exps(con, d)
+        old = con.execute("SELECT sig, plan FROM synth_plans WHERE k=?", (key,)).fetchone()
+    finally:
+        con.close()
+    if not old:
+        raise RuntimeError("Prima crea lo schema.")
+    prev = json.loads(old["plan"])
+    digs = [{"id": r["id"], "title": s(r["name"]) or "(senza titolo)", "results": s(r["risultati"])} for r in rows[:60]]
+    for rt in plan.get("routes") or []:
+        for st in rt.get("steps") or []:
+            for side in ("from", "to"):
+                if st.get(side + "_edited"):
+                    v = _valid_smiles(st.get(side + "_smiles"))
+                    if not v:
+                        raise RuntimeError("Lo SMILES di «%s» non e' valido." % s(st.get(side)))
+                    st[side + "_smiles"] = v
+    new = _clean_plan(plan, digs, english)
+    for rt in new["routes"]:
+        for st in rt["steps"]:
+            for side in ("from", "to"):
+                if st[side + "_smiles"] and not st[side + "_iupac"]:
+                    try:
+                        info = pubchem_lookup(smiles=st[side + "_smiles"])
+                        if info.get("found"):
+                            st[side + "_iupac"] = _cut(info.get("iupac"), 160)
+                    except Exception:
+                        pass
+    for k in ("_v", "_exps", "_diag"):
+        if k in prev:
+            new[k] = prev[k]
+    now = time.time()
+    con = db()
+    con.execute("INSERT OR REPLACE INTO synth_plans(k,sig,plan,t) VALUES(?,?,?,?)", (key, old["sig"], json.dumps(new, ensure_ascii=False), now))
+    con.commit()
+    con.close()
+    out_dir, jpath = _synth_files(title, english)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(jpath, "w", encoding="utf-8") as f:
+            json.dump({"plan": new, "sig": old["sig"], "t": now}, f, ensure_ascii=False)
+    except OSError:
+        pass
+    return {"plan": new, "svgs": _plan_svgs(new)}
+
+
 def _plan_svgs(plan):
     """Disegni delle molecole fatti con RDKit (se installato); altrimenti la pagina usa l'editor JSME."""
     if not rdkit_chem():
@@ -6005,7 +6060,7 @@ ROUTES = {
     "/api/delete": api_delete, "/api/att_open": api_att_open, "/api/att_reveal": api_att_reveal,
     "/api/att_delete": api_att_delete, "/api/clip_paste": api_clip_paste, "/api/docs_reorganize": api_docs_reorganize, "/api/docs_open": api_docs_open, "/api/translate": api_translate, "/api/tr_save": api_tr_save, "/api/merge": api_merge, "/api/lab_get": api_lab_get, "/api/multi_info": api_multi_info, "/api/device_name": api_device_name, "/api/link_diary": api_link_diary, "/api/sync_ver": api_sync_ver, "/api/lab_thread": api_lab_thread, "/api/lab_send": api_lab_send, "/api/msg_thread": api_msg_thread, "/api/msg_send": api_msg_send, "/api/msg_status": api_msg_status, "/api/lab_name": api_lab_name, "/api/lab_add": api_lab_add, "/api/lab_remove": api_lab_remove, "/api/lab_exp": api_lab_exp, "/api/lab_seen": api_lab_seen, "/api/lab_open": api_lab_open, "/api/pick_folder": api_pick_folder, "/api/ui_lang": api_ui_lang, "/api/update_check": api_update_check, "/api/update_apply": api_update_apply, "/api/shortcut": api_shortcut, "/api/projects": api_projects, "/api/ping": api_ping, "/api/quit": api_quit, "/api/sector_set": api_sector_set,
     "/api/chem_detect": api_chem_detect, "/api/chem_identify": api_chem_identify, "/api/chem_image": api_chem_image, "/api/chem_search": api_chem_search,
-    "/api/synth_plan": api_synth_plan, "/api/rdkit_status": api_rdkit_status, "/api/mol_svgs": api_mol_svgs, "/api/rdkit_install": api_rdkit_install, "/api/synth_pptx": api_synth_pptx, "/api/synth_scheme": api_synth_scheme,
+    "/api/synth_plan": api_synth_plan, "/api/synth_save": api_synth_save, "/api/rdkit_status": api_rdkit_status, "/api/mol_svgs": api_mol_svgs, "/api/rdkit_install": api_rdkit_install, "/api/synth_pptx": api_synth_pptx, "/api/synth_scheme": api_synth_scheme,
     "/api/ds_list": api_ds_list, "/api/ds_save": api_ds_save, "/api/ds_delete": api_ds_delete, "/api/ai": api_ai, "/api/key_status": api_key_status,
     "/api/set_keys": api_set_keys, "/api/export": api_export,
     "/api/chemdraw_open": api_chemdraw_open, "/api/chemdraw_set": api_chemdraw_set,
@@ -6472,6 +6527,7 @@ select.aichip{background:#fff;border-color:var(--line);font-size:12.5px;color:va
 .synout{display:flex;flex-direction:column;gap:10px}.synul{margin:6px 0 0 18px;padding:0;font-size:13px}.synul li{margin:2px 0}
 .rxbadge.bad{background:#FEE2E2;color:#991B1B}
 .syndiag summary{cursor:pointer;font-size:13px;font-weight:600}.syndiag{display:flex;flex-direction:column;gap:3px}
+.synprev .synnode{cursor:pointer}.synprev .synnode:hover{fill-opacity:.05}
 </style>
 </head>
 <body>
@@ -7221,6 +7277,16 @@ const EN_PAIRS = [
 ["Comandi rapidi: cerca un esperimento o un comando", "Quick commands: search an experiment or a command"],
 ["Salva (⌘S / Ctrl+S). Il Diario salva comunque da solo mentre scrivi.", "Save (⌘S / Ctrl+S). The Diary also saves by itself while you write."],
 ["📎 Allegati", "📎 Attachments"],
+["Clic per correggere la struttura", "Click to correct the structure"],
+["✏️ Clic su una molecola dello schema per correggerne la struttura o il nome.", "✏️ Click a molecule in the scheme to correct its structure or name."],
+["✅ Struttura corretta e schema salvato", "✅ Structure corrected and scheme saved"],
+["Nome / etichetta (es. FM25)", "Name / label (e.g. FM25)"],
+["✏️ Correggi la struttura", "✏️ Correct the structure"],
+["Disegna o correggi la molecola: la struttura nuova sostituisce quella dedotta dall'AI in tutto lo schema e nella presentazione. Puoi anche incollare o scrivere lo SMILES qui sotto.", "Draw or correct the molecule: the new structure replaces the one deduced by the AI in the whole scheme and in the presentation. You can also paste or type the SMILES below."],
+["✅ Usa questa struttura", "✅ Use this structure"],
+["Disegna la molecola o scrivi lo SMILES.", "Draw the molecule or type the SMILES."],
+["L'editor non si carica (serve internet): puoi correggere scrivendo lo SMILES.", "The editor does not load (internet needed): you can correct by typing the SMILES."],
+["Schema non valido.", "Invalid scheme."],
 ["(struttura dedotta dall'AI: controlla)", "(structure deduced by the AI: check it)"],
 ["Schema salvato: nessuna nuova richiesta all'AI. Per rifarlo premi «↻ Rifai con l'AI».", "Saved scheme: no new request to the AI. To redo it press «↻ Redo with AI»."],
 ["🔍 Strutture trovate negli esperimenti", "🔍 Structures found in the experiments"],
@@ -8832,6 +8898,7 @@ function schemeSVGs(plan, pics) {
       r.nodes.forEach((n, i) => {
         const x = PAD + i * (NW + AW);
         const pic = pics[n.smiles];
+        s += '<rect class="synnode" data-nm="' + X(n.name || "") + '" x="' + x + '" y="' + (top - 6) + '" width="' + NW + '" height="' + (boxH + 12 + iu(n).length * 13) + '" rx="10" fill="#000" fill-opacity="0"><title>' + X(tx("Clic per correggere la struttura")) + "</title></rect>";
         if (pic) {
           s += nestSvg(pic, x, top, NW, PIC_H);
           const nl = wrapTxt(n.name, 26, 2);
@@ -8888,6 +8955,38 @@ function reactionSVG(structs, pics) {
   const W = x + 10, H = H1 + 14;
   return '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '" font-family="Helvetica,Arial,sans-serif"><rect width="100%" height="100%" fill="#fff"/>' + s + "</svg>";
 }
+function editStructure(name, smiles) {
+  return new Promise(resolve => {
+    const nm = h("input", { type: "text", class: "notr", placeholder: "Nome / etichetta (es. FM25)" }); nm.value = name || "";
+    const sm = h("input", { type: "text", class: "notr", placeholder: "SMILES" }); sm.value = smiles || "";
+    const holder = h("div", { id: "jsmeSyn" + Date.now(), style: "min-height:360px;overflow:auto" }, h("div", { class: "muted" }, "Carico l'editor di strutture…"));
+    let applet = null, done = false, typed = false;
+    sm.addEventListener("input", () => { typed = true; });
+    sm.addEventListener("change", () => { if (applet && sm.value.trim()) { try { applet.readGenericMolecularInput(sm.value.trim()); } catch (e) {} } });
+    const finish = v => { if (done) return; done = true; bg.remove(); resolve(v); };
+    const bg = modal([
+      h("div", { class: "h2", style: "margin:0" }, "✏️ Correggi la struttura"),
+      h("div", { class: "hint" }, "Disegna o correggi la molecola: la struttura nuova sostituisce quella dedotta dall'AI in tutto lo schema e nella presentazione. Puoi anche incollare o scrivere lo SMILES qui sotto."),
+      nm, holder, sm,
+      h("div", { class: "btns" },
+        h("button", { class: "btn green", onclick: () => {
+          let v = sm.value.trim();
+          if (applet && !typed) { try { const a = (applet.smiles() || "").trim(); if (a) v = a; } catch (e) {} }
+          if (!v) { alert("Disegna la molecola o scrivi lo SMILES."); return; }
+          finish({ smiles: v, name: nm.value.trim() });
+        } }, "✅ Usa questa struttura"),
+        h("button", { class: "btn grey", onclick: () => finish(null) }, "Annulla"))
+    ]);
+    bg.querySelector(".modal").classList.add("wide");
+    loadJsme().then(() => {
+      holder.innerHTML = "";
+      const w = Math.max(320, Math.min(900, holder.clientWidth || 700));
+      applet = new window.JSApplet.JSME(holder.id, w + "px", "360px");
+      if (smiles) { try { applet.readGenericMolecularInput(smiles); } catch (e) {} }
+      try { applet.setCallBack("AfterStructureModified", ev => { try { if (document.activeElement !== sm) { sm.value = ev.src.smiles() || sm.value; typed = false; } } catch (e) {} }); } catch (e) {}
+    }).catch(e => { holder.innerHTML = ""; holder.append(h("div", { class: "muted" }, "L'editor non si carica (serve internet): puoi correggere scrivendo lo SMILES.")); holder.style.minHeight = "0"; });
+  });
+}
 const blobToB64 = b => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1]); fr.onerror = () => rej(new Error("Lettura non riuscita.")); fr.readAsDataURL(b); });
 async function openSynth(gid) {
   const pr = (await api("projects", {})).projects;
@@ -8933,6 +9032,8 @@ async function openSynth(gid) {
     if (d.cached) out.append(h("div", { class: "muted", style: "font-size:12.5px" }, d.stale ? "⚠️ Alcuni esperimenti sono cambiati dopo l'ultima volta: premi «↻ Rifai con l'AI» per aggiornare." : "Schema salvato: nessuna nuova richiesta all'AI. Per rifarlo premi «↻ Rifai con l'AI»."));
     out.append(h("div", { class: "rxh" }, p.has_sequence ? "🧭 Schema di sintesi" : "🧭 Reazioni svolte (non collegate in sequenza)"));
     const prev = h("div", { class: "synprev" }); svgs.forEach(sv => { const dv = h("div"); dv.innerHTML = sv; prev.append(dv); }); out.append(prev);
+    out.append(h("div", { class: "muted", style: "font-size:12px" }, "✏️ Clic su una molecola dello schema per correggerne la struttura o il nome."));
+    prev.querySelectorAll(".synnode").forEach(el => el.addEventListener("click", () => editNode(el.getAttribute("data-nm"))));
     const dg = d.diag || [];
     if (dg.length) {
       const none = dg.filter(x => !x.n).length;
@@ -8956,6 +9057,21 @@ async function openSynth(gid) {
       h("button", { class: "btn grey", onclick: async () => {
         try { const pngs = await pngsB64(svgs); if (!pngs.length) return; const r = await api("synth_scheme", body({ png: pngs[0] })); status("✅ Schema salvato: " + r.file, 8000); } catch (e) { fail(e); }
       } }, "💾 Salva lo schema (PNG)")));
+  };
+  const editNode = async name => {
+    const p = cur && cur.plan; if (!p) return;
+    let smiles = "", iupac = "";
+    (p.routes || []).forEach(rt => rt.steps.forEach(st => ["from", "to"].forEach(sd => { if (st[sd] === name && st[sd + "_smiles"] && !smiles) { smiles = st[sd + "_smiles"]; iupac = st[sd + "_iupac"] || ""; } })));
+    const res = await editStructure(name, smiles);
+    if (!res) return;
+    (p.routes || []).forEach(rt => rt.steps.forEach(st => ["from", "to"].forEach(sd => {
+      if (st[sd] !== name) return;
+      if (res.smiles !== st[sd + "_smiles"]) { st[sd + "_smiles"] = res.smiles; st[sd + "_iupac"] = ""; st[sd + "_edited"] = true; }
+      st[sd + "_ai"] = false; st[sd] = res.name || name;
+    })));
+    (p.chapters || []).forEach(c => c.experiments.forEach(e => { if (res.name && res.name !== name && e.reaction) e.reaction = e.reaction.split(name).join(res.name); }));
+    try { const d = await api("synth_save", body({ plan: p })); await show(Object.assign({}, cur, { plan: d.plan, svgs: Object.assign({}, cur.svgs || {}, d.svgs || {}), stale: false })); status("✅ Struttura corretta e schema salvato", 5000); }
+    catch (e) { fail(e); }
   };
   const run = async regen => {
     out.innerHTML = ""; out.append(h("div", { class: "muted" }, "⏳ L'AI legge gli esperimenti e prepara schema e capitoli… (può richiedere fino a un minuto)"));

@@ -126,6 +126,8 @@ Dal menu **📂 Documenti ▾** (o dal menu di un gruppo) → **🧭 Schema e pr
 
 Le strutture vengono prese dai file ChemDraw (.cdx, .cdxml, anche incollati) e .mol di ogni esperimento; se un esperimento ha solo l'immagine della struttura, la legge l'AI (una volta sola). Ogni molecola riceve il nome IUPAC da PubChem e compare nello schema sotto l'etichetta usata nel quaderno (FM03…). Il pannello «🔍 Strutture trovate negli esperimenti» dice cosa è stato letto e da quale file.
 
+Quando un composto non ha un file ChemDraw ma la struttura si deduce senza ambiguità (rimozione del Boc, SNAr, ammide…), l'AI la propone: nello schema è segnata «struttura dedotta dall'AI». **Clic su una molecola dello schema** per correggerla nell'editor (o scrivendo lo SMILES) e cambiarne il nome: la correzione vale in tutto lo schema e nella presentazione, e resta salvata.
+
 **RDKit (facoltativo):** con il pulsante «🧪 Installa RDKit» nella finestra dello schema il Diario installa la libreria chimica gratuita RDKit (circa 30 MB): legge i file ChemDraw con il lettore ufficiale e disegna le molecole anche senza internet.
 
 L'AI usa solo i dati scritti nel Diario: va sempre controllato. Lo schema resta in memoria (anche in `Documenti/_Riepiloghi`, quindi su Drive): riaprendo la finestra ricompare subito e l'AI viene richiamata solo con «↻ Rifai con l'AI».

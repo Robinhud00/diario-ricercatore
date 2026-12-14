@@ -98,6 +98,27 @@ dw.api_save({"id": ids[3], "name": "Accoppiamento ammidico → NG012", "date": "
 r3 = dw.api_synth_plan({"project": "NG012", "engine": "claude", "lang": "it"}); assert r3["cached"] and r3["stale"]
 r4 = dw.api_synth_plan({"project": "NG012", "engine": "claude", "lang": "it", "regen": True}); assert not r4["cached"] and len(calls) == 2 and len(vis_calls) == 1, "immagine gia' letta: non si ripaga l'AI"
 
+# correzione a mano di una struttura dedotta dall'AI: salvata senza richiamare l'AI
+import copy
+n_calls = len(calls)
+pe = copy.deepcopy(r4["plan"])
+for rt in pe["routes"]:
+    for st in rt["steps"]:
+        for sd in ("from", "to"):
+            if st[sd] == "FM08":
+                st[sd + "_smiles"], st[sd + "_edited"], st[sd + "_ai"] = "C1CCNCC1C", True, False
+sv = dw.api_synth_save({"project": "NG012", "lang": "it", "plan": pe})
+fm8 = [st for rt in sv["plan"]["routes"] for st in rt["steps"] if st["to"] == "FM08"][0]
+assert fm8["to_smiles"] in ("C1CCNCC1C", "CC1CCCNC1") and not fm8["to_ai"], fm8
+rc2 = dw.api_synth_plan({"project": "NG012", "lang": "it", "cache_only": True})
+assert [st for rt in rc2["plan"]["routes"] for st in rt["steps"] if st["to"] == "FM08"][0]["to_smiles"] == fm8["to_smiles"] and rc2["plan"].get("_exps")
+assert len(calls) == n_calls
+pe2 = copy.deepcopy(pe); pe2["routes"][0]["steps"][0]["to_smiles"] = "C((("; pe2["routes"][0]["steps"][0]["to_edited"] = True
+try:
+    dw.api_synth_save({"project": "NG012", "lang": "it", "plan": pe2}); raise AssertionError("SMILES non valido accettato")
+except RuntimeError as ex:
+    assert "non e' valido" in str(ex)
+p = rc2["plan"]
 import base64
 res = dw.api_synth_pptx({"project": "NG012", "lang": "it", "plan": p, "schemes": [base64.b64encode(png(1600, 500)).decode()], "exp_imgs": {str(ids[0]): base64.b64encode(png(500, 200, (9, 9, 9))).decode()}})
 path = os.path.join(dw.DOC_DIR, "_Riepiloghi", res["file"])

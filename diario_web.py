@@ -42,7 +42,7 @@ for _st in (sys.stdout, sys.stderr):
 
 APP_DIR = os.path.expanduser("~/DiarioRicercatore")
 # Versione del programma: va aumentata a ogni rilascio (la copia con il numero piu' alto vince).
-APP_VERSION = "2026.12.14.5"
+APP_VERSION = "2026.12.14.6"
 # Copia "installata": e' sempre questa a girare, cosi' icona, aggiornamenti e avvii da cartelle diverse usano lo stesso file.
 INSTALL_PATH = os.path.join(APP_DIR, "app", "diario_web.py")
 ATT_DIR = os.path.join(APP_DIR, "allegati")
@@ -5939,9 +5939,18 @@ def api_synth_scheme(d):
     os.makedirs(out_dir, exist_ok=True)
     base = safe_name(group)[:80] + (" - synthetic scheme" if d.get("lang") == "en" else " - schema di sintesi")
     files, path = [], None
+    comb = None
+    if d.get("combined"):
+        try:
+            comb = _b64.b64decode(s(d.get("combined")))
+        except Exception:
+            comb = None
+        if comb and comb[:8] == b"\x89PNG\r\n\x1a\n" and len(comb) < 60000000:
+            raws.append(comb)
+            nums.append(0)
     for k, raw in enumerate(raws):
         n = nums[k] if k < len(nums) else k + 1
-        name = base + (" %d.png" % n if total > 1 else ".png")
+        name = base + ((" completo.png" if d.get("lang") != "en" else " complete.png") if n == 0 else " %d.png" % n if total > 1 else ".png")
         path = os.path.join(out_dir, name)
         with open(path, "wb") as f:
             f.write(raw)
@@ -9011,6 +9020,14 @@ function editStructure(name, smiles) {
     }).catch(e => { holder.innerHTML = ""; holder.append(h("div", { class: "muted" }, "L'editor non si carica (serve internet): puoi correggere scrivendo lo SMILES.")); holder.style.minHeight = "0"; });
   });
 }
+function stackSvgs(list) {
+  // tutte le parti dello schema una sotto l'altra, in un'unica immagine
+  const dims = list.map(sv => { const m = /width="([\d.]+)"[^>]*height="([\d.]+)"/.exec(sv); return m ? [parseFloat(m[1]), parseFloat(m[2])] : [800, 400]; });
+  const W = Math.max.apply(null, dims.map(d => d[0])), H = dims.reduce((a, d) => a + d[1], 0);
+  let y = 0, inner = "";
+  list.forEach((sv, i) => { inner += sv.replace("<svg ", '<svg x="' + (W - dims[i][0]) / 2 + '" y="' + y + '" '); y += dims[i][1]; });
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '"><rect width="100%" height="100%" fill="#fff"/>' + inner + "</svg>";
+}
 const blobToB64 = b => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1]); fr.onerror = () => rej(new Error("Lettura non riuscita.")); fr.readAsDataURL(b); });
 async function openSynth(gid) {
   const pr = (await api("projects", {})).projects;
@@ -9094,7 +9111,8 @@ async function openSynth(gid) {
       h("button", { class: "btn grey", onclick: async () => {
         try {
           const list = chosen(); if (!list.length) { alert("Spunta almeno uno schema."); return; }
-          const r = await api("synth_scheme", body({ pngs: await pngsB64(list), nums: svgs.map((x, i) => i + 1).filter(i => picks[i - 1] !== false), total: svgs.length }));
+          const extra = list.length > 1 ? { combined: (await pngsB64([stackSvgs(list)]))[0] } : {};
+          const r = await api("synth_scheme", body(Object.assign({ pngs: await pngsB64(list), nums: svgs.map((x, i) => i + 1).filter(i => picks[i - 1] !== false), total: svgs.length }, extra)));
           status("✅ " + (r.files.length > 1 ? "Schemi salvati: " : "Schema salvato: ") + r.files.join(", ") + " (" + r.folder + ")", 9000);
         } catch (e) { fail(e); }
       } }, svgs.length > 1 ? "💾 Salva gli schemi scelti (PNG)" : "💾 Salva lo schema (PNG)")));
